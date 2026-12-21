@@ -1,0 +1,14 @@
+# CMake build outputs
+/build/
+/cmake-build-*/
+
+# Local development logs and machine-specific state
+/dev_log/
+/.agents/
+/.aws/
+/.codex/
+/.vscode/
+/.cursor/*
+!/.cursor/skills/
+/.cursor/skills/*
+!/.cursor/skills/test-skill/
