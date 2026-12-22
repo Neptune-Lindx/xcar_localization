@@ -5,6 +5,8 @@
 #include "wall_fusion_config.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +69,43 @@ static int storeLever(float dst[3], int seen[3], int axis, const char *text)
     return WALL_FUSION_OK;
 }
 
+static int storeNhc(wallFusionNhc_t *nhc, const char *key, const char *text)
+{
+    /* 只有回退时长允许显式填 0，未填写时用 -1 占位。 */
+    if (strcmp(key, "nhc_std_mps") == 0)
+    {
+        if (nhc->stdMps != 0 || parseFloat(text, &nhc->stdMps) != WALL_FUSION_OK || nhc->stdMps <= 0)
+            return WALL_FUSION_EINVAL;
+        return WALL_FUSION_OK;
+    }
+
+    double *dst;
+    if (strcmp(key, "nhc_reject_u") == 0)
+        dst = &nhc->rejectU;
+    else if (strcmp(key, "nhc_recovery_u") == 0)
+        dst = &nhc->recoveryU;
+    else if (strcmp(key, "nhc_recovery_s") == 0)
+        dst = &nhc->recoveryS;
+    else if (strcmp(key, "nhc_rollback_s") == 0)
+        dst = &nhc->rollbackS;
+    else if (strcmp(key, "nhc_var_min") == 0)
+        dst = &nhc->varMin;
+    else
+        return WALL_FUSION_EINVAL;
+
+    char *end;
+    errno = 0;
+    double value = strtod(text, &end);
+    if (end == text || *end != '\0' || errno == ERANGE || !isfinite(value))
+        return WALL_FUSION_EINVAL;
+    if (dst == &nhc->rollbackS ? (*dst >= 0 || value < 0) : (*dst != 0 || value <= 0))
+        return WALL_FUSION_EINVAL;
+    if ((dst == &nhc->rejectU || dst == &nhc->recoveryU) && value > sqrt(DBL_MAX))
+        return WALL_FUSION_EINVAL;
+    *dst = value;
+    return WALL_FUSION_OK;
+}
+
 static int storePath(wallFusionConfig_t *cfg, const char *text)
 {
     size_t n;
@@ -98,6 +137,7 @@ int wallFusionConfigLoad(const char *path, wallFusionConfig_t *cfg)
         return WALL_FUSION_EINVAL;
     }
     memset(cfg, 0, sizeof(*cfg));
+    cfg->nhc.rollbackS = -1.0;
     fp = fopen(path, "r");
     if (fp == NULL)
     {
@@ -198,6 +238,28 @@ int wallFusionConfigLoad(const char *path, wallFusionConfig_t *cfg)
                 return WALL_FUSION_EINVAL;
             }
         }
+        else if (strcmp(key, "tilt_acc_max_mps2") == 0 || strcmp(key, "imu_recovery_s") == 0 ||
+                 strcmp(key, "imu_recovery_acc_mps2") == 0)
+        {
+            float *dst = &cfg->tiltAccMaxMps2;
+            if (strcmp(key, "imu_recovery_s") == 0)
+                dst = &cfg->gapParams.stableS;
+            else if (strcmp(key, "imu_recovery_acc_mps2") == 0)
+                dst = &cfg->gapParams.accToleranceMps2;
+            if (*dst != 0 || parseFloat(value, dst) != WALL_FUSION_OK || *dst <= 0)
+            {
+                fclose(fp);
+                return WALL_FUSION_EINVAL;
+            }
+        }
+        else if (strncmp(key, "nhc_", 4) == 0)
+        {
+            if (storeNhc(&cfg->nhc, key, value) != WALL_FUSION_OK)
+            {
+                fclose(fp);
+                return WALL_FUSION_EINVAL;
+            }
+        }
         else if (strcmp(key, "reference_trajectory") == 0)
         {
             if (sawPath || (storePath(cfg, value) != WALL_FUSION_OK))
@@ -219,5 +281,15 @@ int wallFusionConfigLoad(const char *path, wallFusionConfig_t *cfg)
     {
         return WALL_FUSION_EINVAL;
     }
+    const wallFusionNhc_t defaults = wallFusionNhcDefaults();
+    if (!cfg->nhc.rejectU) cfg->nhc.rejectU = defaults.rejectU;
+    if (!cfg->nhc.recoveryU) cfg->nhc.recoveryU = defaults.recoveryU;
+    if (!cfg->nhc.recoveryS) cfg->nhc.recoveryS = defaults.recoveryS;
+    if (cfg->nhc.rollbackS < 0) cfg->nhc.rollbackS = defaults.rollbackS;
+    if (!cfg->nhc.varMin) cfg->nhc.varMin = defaults.varMin;
+    if (!cfg->nhc.stdMps) cfg->nhc.stdMps = defaults.stdMps;
+    if (!cfg->tiltAccMaxMps2) cfg->tiltAccMaxMps2 = WALL_FUSION_TILT_ACC_MAX_MPS2;
+    if (!cfg->gapParams.stableS) cfg->gapParams.stableS = WALL_FUSION_IMU_RECOVERY_S;
+    if (!cfg->gapParams.accToleranceMps2) cfg->gapParams.accToleranceMps2 = WALL_FUSION_IMU_RECOVERY_ACC_MPS2;
     return WALL_FUSION_OK;
 }

@@ -15,6 +15,7 @@
 #define REPLAY_RADIUS_M (0.020f)
 #define REPLAY_GEAR     (36.0f)
 #define REPLAY_PLOT_MS  (20.0)
+#define REPLAY_TILT_TAU_S (1.5) /* 蓝线：重力对陀螺积分角的互补修正时间常数 */
 
 typedef struct
 {
@@ -29,11 +30,42 @@ typedef struct
     double t_ms;
     float left_mps;
     float right_mps;
-    float wall_x_m;
-    float wall_y_m;
 } wheel_sample_t;
 
-static int push_plot(wallReplayPoint_t **pts, size_t *n, size_t *cap, double t, double x, double y)
+typedef struct
+{
+    size_t next_imu;
+    bool aligned;
+    double yaw;
+    wallReplayPoint_t last;
+} wheel_reference_t;
+
+struct wallReplay
+{
+    imu_sample_t *imu;
+    wheel_sample_t *wheels;
+    size_t n_imu, n_wheel;
+    size_t next_imu, next_wheel;
+    double t0, duration_ms, until_ms, last_plot;
+    double gap_elapsed_s;  /* 当前断帧区间已经用轮速推进的采样时长 */
+    size_t gap_count, gap_steps, gap_invalid;
+    double gap_total_s;
+    size_t recovery_count;
+    double recovery_total_s;
+    bool failed;
+    wheel_reference_t reference;
+    float lever[3];
+    wallFusionState_t state;
+    wallFusionBuffer_t history;
+
+    /* 在线时复用当前批次的缓冲区；批量回放只推进一次，直接移交同一块内存。 */
+    wallReplayPoint_t *collected, *fusion;
+    size_t cap_c, cap_f;
+    size_t total_fusion;
+    wallReplayPoint_t last_fusion;
+};
+
+static int push_plot(wallReplayPoint_t **pts, size_t *n, size_t *cap, wallReplayPoint_t point)
 {
     if (*n == *cap)
     {
@@ -46,10 +78,7 @@ static int push_plot(wallReplayPoint_t **pts, size_t *n, size_t *cap, double t, 
         *pts = grown;
         *cap = next;
     }
-    (*pts)[*n].t_ms = t;
-    (*pts)[*n].x_m = x;
-    (*pts)[*n].y_m = y;
-    (*n)++;
+    (*pts)[(*n)++] = point;
     return 0;
 }
 
@@ -254,7 +283,7 @@ static int load_imu(const char *path, imu_sample_t **out, size_t *count)
             continue;
         }
         t_us = strtod(t_text, &end);
-        if (end == t_text)
+        if (end == t_text || !isfinite(t_us))
         {
             continue;
         }
@@ -263,7 +292,7 @@ static int load_imu(const char *path, imu_sample_t **out, size_t *count)
             continue;
         }
         update_us = strtod(update_text, &end);
-        if (end == update_text)
+        if (end == update_text || !isfinite(update_us))
         {
             continue;
         }
@@ -318,8 +347,6 @@ static int load_wheels(const char *path, wheel_sample_t **out, size_t *count)
     int i_t;
     int i_l;
     int i_r;
-    int i_x;
-    int i_y;
 
     *out = NULL;
     *count = 0;
@@ -336,12 +363,10 @@ static int load_wheels(const char *path, wheel_sample_t **out, size_t *count)
     i_t = header_index(line, "mono_ms");
     i_l = header_index(line, "left_mps");
     i_r = header_index(line, "right_mps");
-    i_x = header_index(line, "wall_x_m");
-    i_y = header_index(line, "wall_y_m");
-    if ((i_t < 0) || (i_l < 0) || (i_r < 0) || (i_x < 0) || (i_y < 0))
+    if ((i_t < 0) || (i_l < 0) || (i_r < 0))
     {
         fclose(fp);
-        fprintf(stderr, "wall_odom.csv 缺少 mono_ms、left_mps、right_mps 或位姿\n");
+        fprintf(stderr, "wall_odom.csv 缺少 mono_ms、left_mps 或 right_mps\n");
         return -1;
     }
     while (fgets(line, (int)sizeof(line), fp) != NULL)
@@ -350,27 +375,18 @@ static int load_wheels(const char *path, wheel_sample_t **out, size_t *count)
         char *end = NULL;
         wheel_sample_t sample;
 
-        if ((csv_copy(line, i_t, text, sizeof(text)) != 0) || ((sample.t_ms = strtod(text, &end), end == text)))
+        if ((csv_copy(line, i_t, text, sizeof(text)) != 0) || ((sample.t_ms = strtod(text, &end), end == text)) ||
+            !isfinite(sample.t_ms))
         {
             continue;
         }
         if ((csv_copy(line, i_l, text, sizeof(text)) != 0) ||
-            ((sample.left_mps = strtof(text, &end), end == text)))
+            ((sample.left_mps = strtof(text, &end), end == text)) || !isfinite(sample.left_mps))
         {
             continue;
         }
         if ((csv_copy(line, i_r, text, sizeof(text)) != 0) ||
-            ((sample.right_mps = strtof(text, &end), end == text)))
-        {
-            continue;
-        }
-        if ((csv_copy(line, i_x, text, sizeof(text)) != 0) ||
-            ((sample.wall_x_m = strtof(text, &end), end == text)))
-        {
-            continue;
-        }
-        if ((csv_copy(line, i_y, text, sizeof(text)) != 0) ||
-            ((sample.wall_y_m = strtof(text, &end), end == text)))
+            ((sample.right_mps = strtof(text, &end), end == text)) || !isfinite(sample.right_mps))
         {
             continue;
         }
@@ -410,233 +426,431 @@ static float mps_to_rpm(float mps)
     return mps * 60.0f / (2.0f * 3.14159265358979323846f * REPLAY_RADIUS_M);
 }
 
-static void body_center_plot(float xImu, float yImu, float yawRad, const float lever[3],
-                             double *yRight, double *zUp)
+/* 蓝线只用原始 IMU，不取红线的航向、零偏、判静或 NHC 状态。 */
+static void updateReferenceTilt(wheel_reference_t *ref, const imu_sample_t *imu,
+                                double dt_us, float accMax)
 {
-    float c = cosf(yawRad);
-    float sn = sinf(yawRad);
-    float xBody = xImu + (lever[1] * c) - (lever[0] * sn);
-    float yBody = yImu + (lever[1] * sn) + (lever[0] * c);
+    const double turn = 2.0 * 3.14159265358979323846;
+    float acc[3], gyro[3], gravityYaw = 0.0f;
+    bool locked = false;
+    wallFusionMapBody(imu->acc, acc);
+    if (hypot(hypot(acc[0], acc[2]), acc[1]) <= accMax)
+        wallFusionGravityFromAcc(acc[0], acc[2], &locked, &gravityYaw);
+    if (!ref->aligned)
+    {
+        ref->aligned = locked;
+        ref->yaw = gravityYaw;
+        return;
+    }
 
-    /* 车底杆臂穿出墙面。水平是固件 wall_x，垂直是固件 wall_y。 */
-    (void)lever[2];
-    *yRight = (double)xBody;
-    *zUp = -(double)yBody;
+    /* 不把重帧或断帧后的瞬时角速率积分到整段缺口。 */
+    if (dt_us <= 0 || dt_us > WALL_FUSION_DT_MAX_US) return;
+    const double dt = dt_us * 1e-6;
+    wallFusionMapBody(imu->gyro, gyro);
+    if (isfinite(gyro[1])) ref->yaw += gyro[1] * dt;
+    if (locked)
+    {
+        /* 跨越 ±π 时沿最短角差修正。 */
+        const double error = remainder(gravityYaw - ref->yaw, turn);
+        ref->yaw += dt / (REPLAY_TILT_TAU_S + dt) * error;
+    }
+    ref->yaw = remainder(ref->yaw, turn);
+}
+
+static wallReplayPoint_t stepReference(wallReplay_t *r, const wheel_sample_t *w)
+{
+    wheel_reference_t *ref = &r->reference;
+    /* 独立游标包含同刻 IMU，但不改变红线先入轮速再处理 IMU 的顺序。 */
+    while (ref->next_imu < r->n_imu && r->imu[ref->next_imu].t_ms <= w->t_ms)
+    {
+        const size_t i = ref->next_imu++;
+        const double dt_us = i ? r->imu[i].update_us - r->imu[i - 1].update_us : 0.0;
+        updateReferenceTilt(ref, &r->imu[i], dt_us, r->state.tiltAccMaxMps2);
+    }
+
+    wallReplayPoint_t p = ref->last;
+    p.t_ms = w->t_ms - r->t0;
+    if (ref->aligned)
+    {
+        const double v = 0.5 * ((double)w->left_mps + w->right_mps);
+        p.vxb_mps = v;
+        p.vzb_mps = 0.0;
+        p.vx_mps = v * cos(ref->yaw);
+        p.vz_mps = -v * sin(ref->yaw);
+        /* 按相邻轮速的真实时间差对墙面速度做梯形积分，首点从原点起。 */
+        if (isfinite(ref->last.vx_mps))
+        {
+            const double dt = (p.t_ms - ref->last.t_ms) * 0.001;
+            p.x_m += 0.5 * (ref->last.vx_mps + p.vx_mps) * dt;
+            p.z_m += 0.5 * (ref->last.vz_mps + p.vz_mps) * dt;
+        }
+    }
+    else
+        p.vx_mps = p.vz_mps = p.vxb_mps = p.vzb_mps = NAN;
+    ref->last = p;
+    return p;
+}
+
+static int push_body_center(wallReplayPoint_t **pts, size_t *n, size_t *cap, double t,
+                            const wallFusionState_t *state, const float lever[3])
+{
+    const wallFusionOutput_t *imu = &state->out;
+    float dx;
+    float dz;
+
+    /* 配置沿用标注右、前、顶，前两项分别是 Xb、Zb。 */
+    wallFusionRotateXZ(imu->yawRad, lever[0], lever[1], &dx, &dz);
+    /* 墙面系车体中心速度 = IMU 速度 + (0, ωY, 0) × (dx, 0, dz)。
+     * 判静时名义速度和角速度均为零；冻结时不能沿用上拍的名义速度。 */
+    const double vx = imu->valid ? state->nomVx + (double)imu->omegaRads * dz : NAN;
+    const double vz = imu->valid ? state->nomVz - (double)imu->omegaRads * dx : NAN;
+    /* 先补到车体中心，再按该拍融合航向逆旋转。+Zb 指向车头，不是 NHC 的 −Zb。 */
+    const double c = cos(imu->yawRad), s = sin(imu->yawRad);
+    return push_plot(pts, n, cap, (wallReplayPoint_t){
+        .t_ms = t, .x_m = imu->xM + dx, .z_m = imu->zM + dz,
+        .vx_mps = vx, .vz_mps = vz,
+        .vxb_mps = c * vx - s * vz, .vzb_mps = s * vx + c * vz
+    });
+}
+
+void wallReplayClose(wallReplay_t *r)
+{
+    if (r != NULL)
+    {
+        free(r->imu);
+        free(r->wheels);
+        free(r->history.samples);
+        free(r->collected);
+        free(r->fusion);
+        free(r);
+    }
+}
+
+static wallReplay_t *openReplay(const char *trajectoryDir, const float lever[3], const wallFusionConfig_t *cfg)
+{
+    char imu_path[1200];
+    char wheel_path[1200];
+
+    if (trajectoryDir == NULL || trajectoryDir[0] == '\0' || lever == NULL)
+        return NULL;
+    if (join_file(trajectoryDir, "imu_udp.csv", imu_path, sizeof(imu_path)) != 0 ||
+        join_file(trajectoryDir, "wall_odom.csv", wheel_path, sizeof(wheel_path)) != 0)
+    {
+        fprintf(stderr, "采集目录路径过长\n");
+        return NULL;
+    }
+
+    wallReplay_t *r = calloc(1, sizeof(*r));
+    if (r == NULL)
+        return NULL;
+    if (load_imu(imu_path, &r->imu, &r->n_imu) != 0 ||
+        load_wheels(wheel_path, &r->wheels, &r->n_wheel) != 0)
+    {
+        wallReplayClose(r);
+        return NULL;
+    }
+
+    r->t0 = r->n_wheel ? r->wheels[0].t_ms : r->imu[0].t_ms;
+    double end_ms = r->imu[r->n_imu - 1].t_ms;
+    if (r->n_wheel)
+        end_ms = fmax(end_ms, r->wheels[r->n_wheel - 1].t_ms);
+    r->duration_ms = end_ms - r->t0;
+    r->until_ms = -1.0;
+    r->last_plot = -REPLAY_PLOT_MS;
+    memcpy(r->lever, lever, sizeof(r->lever));
+    wallFusionInit(&r->state);
+    if (cfg != NULL)
+    {
+        r->state.nhc = cfg->nhc;
+        /* 兼容只指定旧字段的调用方。 */
+        if (cfg->tiltAccMaxMps2 > 0) r->state.tiltAccMaxMps2 = cfg->tiltAccMaxMps2;
+        if (cfg->gapParams.stableS > 0) r->state.gapParams.stableS = cfg->gapParams.stableS;
+        if (cfg->gapParams.accToleranceMps2 > 0)
+            r->state.gapParams.accToleranceMps2 = cfg->gapParams.accToleranceMps2;
+    }
+    if (!isfinite(r->state.nhc.rollbackS) || r->state.nhc.rollbackS < 0)
+    {
+        wallReplayClose(r);
+        return NULL;
+    }
+    if (r->n_wheel && r->state.nhc.rollbackS > 0)
+    {
+        /* 根据采样时钟计算最密窗口的容量，避免按固定帧率截断或在步进中分配。 */
+        size_t first = 0;
+        for (size_t i = 0; i < r->n_imu; ++i)
+        {
+            while (first < i && (r->imu[i].update_us - r->imu[first].update_us) * 1e-6 > r->state.nhc.rollbackS)
+                ++first;
+            if (i - first + 1 > r->history.capacity)
+                r->history.capacity = i - first + 1;
+        }
+        r->history.samples = calloc(r->history.capacity, sizeof(*r->history.samples));
+        if (!r->history.samples)
+        {
+            wallReplayClose(r);
+            return NULL;
+        }
+    }
+    if (r->n_wheel)
+        printf("蓝线：逐帧互补滤波（时间常数 %g s），双轮均速投影积分\n", REPLAY_TILT_TAU_S);
+    printf("融合倾角修正：%g Hz，原始三轴加速度模长上限 %g m/s²\n",
+           WALL_FUSION_GRAVITY_HZ, r->state.tiltAccMaxMps2);
+    printf("侧向 NHC：剔除 u > %g，恢复 u < %g 持续 %g s，观测标准差 %g m/s，方差下限 %g (m/s)²\n",
+           r->state.nhc.rejectU, r->state.nhc.recoveryU, r->state.nhc.recoveryS,
+           r->state.nhc.stdMps, r->state.nhc.varMin);
+    printf("侧滑回退：窗口 %g s，输入缓存容量 %zu 帧\n", r->state.nhc.rollbackS, r->history.capacity);
+    printf("断帧恢复：比力模长偏差 ≤ %g m/s² 持续 %g s\n",
+           r->state.gapParams.accToleranceMps2, r->state.gapParams.stableS);
+    return r;
+}
+
+wallReplay_t *wallReplayOpen(const wallFusionConfig_t *cfg)
+{
+    return cfg ? openReplay(cfg->referenceTrajectory, cfg->leverImuToBodyM, cfg) : NULL;
+}
+
+double wallReplayDurationMs(const wallReplay_t *r)
+{
+    return r->duration_ms;
+}
+
+bool wallReplayHasWheels(const wallReplay_t *r)
+{
+    return r->n_wheel != 0;
+}
+
+bool wallReplayHasReferenceSpeed(const wallReplay_t *r)
+{
+    return wallReplayHasWheels(r);
+}
+
+/* 只看相邻 IMU 的采样时标，不把 local_us 抖动当成掉帧。 */
+static bool inImuGap(const wallReplay_t *r, size_t i)
+{
+    return r->state.aligned && i > 0 && i < r->n_imu &&
+           r->imu[i].update_us - r->imu[i - 1].update_us > WALL_FUSION_DT_MAX_US;
+}
+
+static int stepFusion(wallReplay_t *r, size_t i, bool atWheel, size_t *nFusion)
+{
+    const imu_sample_t *imu = &r->imu[i];
+    const double t_ms = atWheel ? r->wheels[r->next_wheel - 1].t_ms : imu->t_ms;
+    const double t_rel = t_ms - r->t0;
+    if (t_rel < 0.0)
+        return 0;
+
+    /* 记录时刻决定何时解算，IMU 自身的采样间隔决定积分步长。 */
+    const double dt = (i && r->imu[i - 1].t_ms >= r->t0)
+                          ? (imu->update_us - r->imu[i - 1].update_us) / 1000000.0
+                          : 0.0;
+    wallFusionInput_t in = {0};
+    in.dtS = (float)dt;
+    in.trackWidthM = REPLAY_TRACK_M;
+    in.wheelRadiusM = REPLAY_RADIUS_M;
+    in.gearRatio = REPLAY_GEAR;
+    in.leftC610Sign = 1.0f;
+    in.rightC610Sign = -1.0f;
+    if (!atWheel)
+    {
+        in.imuValid = true;
+        memcpy(in.accMps2, imu->acc, sizeof(imu->acc));
+        memcpy(in.gyroRads, imu->gyro, sizeof(imu->gyro));
+    }
+
+    wallFusionState_t *state = &r->state;
+    if (!r->n_wheel)
+    {
+        if (dt == 0.0) return 0;
+        if (wallFusionStep(state, &in) != WALL_FUSION_OK || dt > WALL_FUSION_DT_MAX_S)
+            return -1;
+        if (state->zvFill < WALL_FUSION_ZV_WS) return 0;
+        if (!state->stationary)
+        {
+            fprintf(stderr, "%.3f s 未通过 IMU 判静，缺少轮速，停止回放。\n", t_rel / 1000);
+            return -1;
+        }
+        if (t_rel - r->last_plot < REPLAY_PLOT_MS) return 0;
+        r->last_plot = t_rel;
+        return push_plot(&r->fusion, nFusion, &r->cap_f, (wallReplayPoint_t){
+            .t_ms = t_rel, .x_m = state->out.xM, .z_m = state->out.zM,
+            .vx_mps = NAN, .vz_mps = NAN, .vxb_mps = NAN, .vzb_mps = NAN
+        });
+    }
+
+    /* 同一时刻的所有轮速先于 IMU 入队。沿 +Xb 正滚时，(日志右−日志左)/L 与 ωY 同号。 */
+    const wheel_sample_t *wheel = &r->wheels[r->next_wheel - 1];
+    const bool recovering = state->imuRecovering;
+    in.leftRpmValid = in.rightRpmValid = true;
+    in.leftOutputRpm = mps_to_rpm(wheel->right_mps);
+    in.rightOutputRpm = mps_to_rpm(wheel->left_mps);
+    if (inImuGap(r, i))
+    {
+        /* 轮速按 mono_ms 分段，按比例分配 update_us 的总时长。
+         * 每条轮速到达时立刻出点；恢复 IMU 仅补最后一段，不再跨缺口积分。 */
+        const double start = r->imu[i - 1].t_ms;
+        const double elapsed = atWheel ? dt * ((t_ms - start) / (imu->t_ms - start)) : dt;
+        in.imuGap = true;
+        /* 整个缺口连一条轮速也没有时，不用断帧前的旧速度外推。 */
+        in.leftRpmValid = in.rightRpmValid = wheel->t_ms >= start;
+        in.dtS = (float)(elapsed - r->gap_elapsed_s);
+        r->gap_elapsed_s = atWheel ? elapsed : 0.0;
+        if (!atWheel)
+        {
+            ++r->gap_count;
+            r->gap_total_s += dt;
+        }
+        if (in.dtS <= 0.0f) return 0;
+    }
+    else if (recovering && t_ms - wheel->t_ms > WALL_FUSION_DT_MAX_US / 1000.0)
+    {
+        /* 等待 IMU 判稳时不能用已经过期的双轮速度连续外推。 */
+        in.leftRpmValid = in.rightRpmValid = false;
+    }
+    if (!state->aligned)
+    {
+        const int rc = wallFusionAlign(state, in.accMps2, r->lever);
+        if (rc == WALL_FUSION_UNAVAILABLE) return 0;
+        if (rc != WALL_FUSION_OK)
+        {
+            fprintf(stderr, "初始对准失败\n");
+            return -1;
+        }
+        printf("对准 航向 %.3f rad，车体中心在原点，IMU 墙面 X %.4f m Z %.4f m\n",
+               state->out.yawRad, state->out.xM, state->out.zM);
+    }
+    else if (wallFusionStepBuffered(state, &in, &r->history) != WALL_FUSION_OK)
+    {
+        fprintf(stderr, "融合步进失败\n");
+        return -1;
+    }
+
+    if (in.imuGap)
+    {
+        if (state->out.valid) ++r->gap_steps;
+        else ++r->gap_invalid;
+    }
+    else
+    {
+        if (recovering)
+        {
+            r->recovery_total_s += dt;
+            if (!state->imuRecovering) ++r->recovery_count;
+        }
+        if (t_rel - r->last_plot < REPLAY_PLOT_MS && !(recovering && !state->imuRecovering)) return 0;
+    }
+    r->last_plot = t_rel;
+    return push_body_center(&r->fusion, nFusion, &r->cap_f, t_rel, state, r->lever);
+}
+
+static void printSummary(const wallReplay_t *r)
+{
+    if (!r->n_wheel)
+    {
+        printf("仅 IMU 判静通过，%zu 个静止点，未进行墙面定位。\n", r->total_fusion);
+        return;
+    }
+    const wallFusionState_t *state = &r->state;
+    printf("IMU 断帧：%zu 段，合计 %.3f s，轮速投影 %zu 步，无法补算 %zu 步\n",
+           r->gap_count, r->gap_total_s, r->gap_steps, r->gap_invalid);
+    printf("断帧后等待判稳 %.3f s，恢复 %zu 次，结束时%s\n",
+           r->recovery_total_s, r->recovery_count, state->imuRecovering ? "仍等待" : "已正常");
+    /* 每次超限进入暂停，必然对应一次恢复或回放结束时尚未恢复的这一次。 */
+    const unsigned slipRejects = state->nhcRecovered + (unsigned)state->nhcSuspended;
+    printf("倾角修正：三轴加速度模长超限跳过 %u 次\n", (unsigned)state->tiltAccRejected);
+    printf("侧向 NHC：正常 %u 次，超限剔除 %u 次，其他拒绝 %u 次\n",
+           (unsigned)state->nhcAccepted, slipRejects, (unsigned)state->nhcRejected - slipRejects);
+    printf("侧向 NHC：暂停 %u 拍，恢复 %u 次，结束时%s\n",
+           (unsigned)state->nhcHeld, (unsigned)state->nhcRecovered,
+           state->nhcSuspended ? "仍暂停" : "已启用");
+    printf("侧滑回退：重算 %u 次，撤销 %u 次 NHC 更新\n",
+           (unsigned)state->nhcRollbacks, (unsigned)state->nhcUndone);
+    printf("零偏保护拒绝 %u 次（涉及加计 %u 次、陀螺 %u 次，可重叠）\n",
+           (unsigned)state->biasRejected, (unsigned)state->biasAccelRejected, (unsigned)state->biasGyroRejected);
+    printf("融合 %zu 点，末位置 X %.3f m，Z %.3f m，标度 L %.3f R %.3f，加计零偏 %.3f %.3f，Y 轴陀螺零偏 %.4f rad/s\n",
+           r->total_fusion, r->last_fusion.x_m, r->last_fusion.z_m,
+           state->scaleLeft, state->scaleRight, state->baRight, state->baForward, state->bgIn);
+}
+
+int wallReplayAdvance(wallReplay_t *r, double untilMs, wallReplayBatch_t *out)
+{
+    if (out == NULL) return -1;
+    *out = (wallReplayBatch_t){0};
+    if (r == NULL || r->failed || !isfinite(untilMs) || untilMs < 0 || untilMs < r->until_ms)
+        return -1;
+    if (r->until_ms >= r->duration_ms) return 0;
+
+    size_t nc = 0, nf = 0;
+    while (r->next_wheel < r->n_wheel || r->next_imu < r->n_imu)
+    {
+        const double tw = r->next_wheel < r->n_wheel ? r->wheels[r->next_wheel].t_ms : INFINITY;
+        const double ti = r->next_imu < r->n_imu ? r->imu[r->next_imu].t_ms : INFINITY;
+        if (fmin(tw, ti) - r->t0 > untilMs)
+            break;
+        if (tw <= ti)
+        {
+            const wheel_sample_t *w = &r->wheels[r->next_wheel++];
+            if (push_plot(&r->collected, &nc, &r->cap_c, stepReference(r, w)) != 0)
+                goto fail;
+            /* 只使用已到达的轮速和断帧前的加速度。与恢复帧同刻的轮速由该帧处理。 */
+            if (tw < ti && inImuGap(r, r->next_imu) &&
+                stepFusion(r, r->next_imu, true, &nf) != 0)
+                goto fail;
+        }
+        else if (stepFusion(r, r->next_imu++, false, &nf) != 0)
+            goto fail;
+    }
+
+    r->until_ms = untilMs;
+    r->total_fusion += nf;
+    if (nf) r->last_fusion = r->fusion[nf - 1];
+    if (untilMs >= r->duration_ms)
+    {
+        if (r->total_fusion == 0)
+        {
+            fprintf(stderr, "融合没有产出轨迹\n");
+            goto fail;
+        }
+        printSummary(r);
+    }
+    out->collected = nc ? r->collected : NULL;
+    out->fusion = nf ? r->fusion : NULL;
+    out->nCollected = nc;
+    out->nFusion = nf;
+    return 0;
+
+fail:
+    r->failed = true;
+    return -1;
+}
+
+static int finishReplay(wallReplay_t *r, wallReplayPoint_t **collected, size_t *nCollected,
+                        wallReplayPoint_t **fusion, size_t *nFusion)
+{
+    wallReplayBatch_t batch;
+    const int rc = r ? wallReplayAdvance(r, r->duration_ms, &batch) : -1;
+    *collected = *fusion = NULL;
+    *nCollected = *nFusion = 0;
+    if (rc == 0)
+    {
+        *collected = r->collected;
+        *fusion = r->fusion;
+        *nCollected = batch.nCollected;
+        *nFusion = batch.nFusion;
+        r->collected = r->fusion = NULL;
+    }
+    wallReplayClose(r);
+    return rc;
+}
+
+int wallReplayRunConfig(const wallFusionConfig_t *cfg, wallReplayPoint_t **collected, size_t *nCollected,
+                        wallReplayPoint_t **fusion, size_t *nFusion)
+{
+    return finishReplay(wallReplayOpen(cfg), collected, nCollected, fusion, nFusion);
 }
 
 int wallReplayRun(const char *trajectoryDir, const float leverImuToBodyM[3],
                   wallReplayPoint_t **collected, size_t *nCollected,
                   wallReplayPoint_t **fusion, size_t *nFusion)
 {
-    char imu_path[1200];
-    char wheel_path[1200];
-    imu_sample_t *imu = NULL;
-    wheel_sample_t *wheels = NULL;
-    size_t n_imu = 0;
-    size_t n_wheel = 0;
-    size_t cap_c = 0;
-    size_t cap_f = 0;
-    size_t wheel_i = 0;
-    wallFusionState_t state;
-    double t0;
-    double prev_update_us = 0.0;
-    double last_plot = -1.0e9;
-    float left = 0.0f;
-    float right = 0.0f;
-    int have_prev = 0;
-    int aligned = 0;
-    int rc = -1;
-
-    *collected = NULL;
-    *fusion = NULL;
-    *nCollected = 0;
-    *nFusion = 0;
-    if ((trajectoryDir == NULL) || (trajectoryDir[0] == '\0') || (leverImuToBodyM == NULL))
-    {
-        return -1;
-    }
-    if ((join_file(trajectoryDir, "imu_udp.csv", imu_path, sizeof(imu_path)) != 0) ||
-        (join_file(trajectoryDir, "wall_odom.csv", wheel_path, sizeof(wheel_path)) != 0))
-    {
-        fprintf(stderr, "采集目录路径过长\n");
-        return -1;
-    }
-    if ((load_imu(imu_path, &imu, &n_imu) != 0) || (load_wheels(wheel_path, &wheels, &n_wheel) != 0))
-    {
-        free(imu);
-        free(wheels);
-        return -1;
-    }
-
-    t0 = n_wheel ? wheels[0].t_ms : imu[0].t_ms;
-    for (size_t i = 0; i < n_wheel; i++)
-    {
-        if (push_plot(collected, nCollected, &cap_c, wheels[i].t_ms - t0, wheels[i].wall_x_m,
-                      wheels[i].wall_y_m) != 0)
-        {
-            goto done;
-        }
-    }
-    if (*nCollected > 0)
-    {
-        double x0 = (*collected)[0].x_m;
-        double y0 = (*collected)[0].y_m;
-
-        for (size_t i = 0; i < *nCollected; i++)
-        {
-            (*collected)[i].x_m -= x0;
-            (*collected)[i].y_m -= y0;
-        }
-    }
-
-    wallFusionInit(&state);
-    if (n_wheel)
-    {
-        left = wheels[0].left_mps;
-        right = wheels[0].right_mps;
-    }
-    for (size_t i = 0; i < n_imu; i++)
-    {
-        wallFusionInput_t in;
-        double t_rel;
-        double dt;
-
-        if (imu[i].t_ms < t0)
-        {
-            continue;
-        }
-        while ((wheel_i + 1 < n_wheel) && (wheels[wheel_i + 1].t_ms <= imu[i].t_ms))
-        {
-            wheel_i++;
-            left = wheels[wheel_i].left_mps;
-            right = wheels[wheel_i].right_mps;
-        }
-        t_rel = imu[i].t_ms - t0;
-        if (!have_prev)
-        {
-            dt = 0.0;
-            have_prev = 1;
-        }
-        else
-        {
-            dt = (imu[i].update_us - prev_update_us) / 1000000.0;
-        }
-        prev_update_us = imu[i].update_us;
-
-        memset(&in, 0, sizeof(in));
-        in.dtS = (float)dt;
-        in.trackWidthM = REPLAY_TRACK_M;
-        in.wheelRadiusM = REPLAY_RADIUS_M;
-        in.gearRatio = REPLAY_GEAR;
-        in.leftC610Sign = 1.0f;
-        in.rightC610Sign = -1.0f;
-        in.leftRpmValid = true;
-        in.rightRpmValid = true;
-        in.leftOutputRpm = mps_to_rpm(left);
-        in.rightOutputRpm = mps_to_rpm(right);
-        in.imuValid = true;
-        in.accMps2[0] = imu[i].acc[0];
-        in.accMps2[1] = imu[i].acc[1];
-        in.accMps2[2] = imu[i].acc[2];
-        in.gyroRads[0] = imu[i].gyro[0];
-        in.gyroRads[1] = imu[i].gyro[1];
-        in.gyroRads[2] = imu[i].gyro[2];
-        if (!n_wheel)
-        {
-            in.leftRpmValid = in.rightRpmValid = false;
-            if (dt == 0.0) continue;
-            if (wallFusionStep(&state, &in) != WALL_FUSION_OK || dt > WALL_FUSION_DT_MAX_S)
-                goto done;
-            if (state.zvFill < WALL_FUSION_ZV_WS) continue;
-            if (!state.stationary)
-            {
-                fprintf(stderr, "%.3f s 未通过 IMU 判静，缺少轮速，停止回放。\n", t_rel / 1000);
-                goto done;
-            }
-            if (t_rel - last_plot >= REPLAY_PLOT_MS)
-            {
-                if (push_plot(fusion, nFusion, &cap_f, t_rel, state.out.xM, state.out.yM) != 0)
-                    goto done;
-                last_plot = t_rel;
-            }
-            continue;
-        }
-        if (!aligned)
-        {
-            int align_rc = wallFusionAlign(&state, in.accMps2, leverImuToBodyM);
-
-            if (align_rc == WALL_FUSION_UNAVAILABLE)
-            {
-                continue;
-            }
-            if (align_rc != WALL_FUSION_OK)
-            {
-                fprintf(stderr, "初始对准失败\n");
-                goto done;
-            }
-            aligned = 1;
-            {
-                double y_right;
-                double z_up;
-
-                body_center_plot(state.out.xM, state.out.yM, state.out.yawRad, leverImuToBodyM,
-                                 &y_right, &z_up);
-                if (push_plot(fusion, nFusion, &cap_f, t_rel, y_right, z_up) != 0)
-                {
-                    goto done;
-                }
-                last_plot = t_rel;
-            }
-            printf("对准 航向 %.3f rad，车体中心在原点，IMU 墙面 x %.4f m y %.4f m\n",
-                   state.out.yawRad, state.out.xM, state.out.yM);
-            continue;
-        }
-        if (wallFusionStep(&state, &in) != WALL_FUSION_OK)
-        {
-            fprintf(stderr, "融合步进失败\n");
-            goto done;
-        }
-        if ((t_rel - last_plot) >= REPLAY_PLOT_MS || (*nFusion == 0))
-        {
-            double y_right;
-            double z_up;
-
-            /* 内部 +x 是固件 wall_x，内部 −y 是固件 wall_y。红线是车体中心。 */
-            body_center_plot(state.out.xM, state.out.yM, state.out.yawRad, leverImuToBodyM, &y_right,
-                             &z_up);
-            if (push_plot(fusion, nFusion, &cap_f, t_rel, y_right, z_up) != 0)
-            {
-                goto done;
-            }
-            last_plot = t_rel;
-        }
-    }
-    if (*nFusion == 0)
-    {
-        fprintf(stderr, "融合没有产出轨迹\n");
-        goto done;
-    }
-    if (!n_wheel)
-    {
-        printf("仅 IMU 判静通过，%zu 个静止点，未进行墙面定位。\n", *nFusion);
-        rc = 0;
-        goto done;
-    }
-    printf("融合 %zu 点，末位置 y %.3f m，z %.3f m，标度 L %.3f R %.3f，加计零偏 %.3f %.3f，陀螺零偏 %.4f rad/s\n",
-           *nFusion, (*fusion)[*nFusion - 1].x_m, (*fusion)[*nFusion - 1].y_m,
-           state.scaleLeft, state.scaleRight, state.baRight, state.baForward, state.bgUp);
-    rc = 0;
-done:
-    if (rc != 0)
-    {
-        free(*collected);
-        free(*fusion);
-        *collected = NULL;
-        *fusion = NULL;
-        *nCollected = 0;
-        *nFusion = 0;
-    }
-    free(imu);
-    free(wheels);
-    return rc;
+    return finishReplay(openReplay(trajectoryDir, leverImuToBodyM, NULL), collected, nCollected, fusion, nFusion);
 }

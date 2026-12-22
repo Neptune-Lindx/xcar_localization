@@ -1,6 +1,6 @@
 /**
  * @file wall_fusion_config.h
- * @brief 读取墙面融合配置：IMU 到前后轮和车体中心的杆臂，以及参考轨迹路径
+ * @brief 读取墙面融合配置：杆臂、倾角、侧向 NHC、断帧恢复和参考轨迹路径
  */
 #ifndef WALL_FUSION_CONFIG_H
 #define WALL_FUSION_CONFIG_H
@@ -22,10 +22,14 @@ typedef struct
     float leverImuToRearM[3];
     float leverImuToBodyM[3];
     char referenceTrajectory[WALL_FUSION_CONFIG_PATH_MAX];
+    wallFusionNhc_t nhc;
+    wallFusionGapParams_t gapParams;
+    float tiltAccMaxMps2;
 } wallFusionConfig_t;
 
 /**
- * @brief 从文本配置读入。缺键、重复键或杆臂不是一个有限数时返回 WALL_FUSION_EINVAL。
+ * @brief 杆臂、轨迹路径必填。倾角、NHC 和断帧恢复参数可逐项省略，填写时须为有限正数，
+ *        仅 nhc_rollback_s 可为 0（关闭回退）。拒绝重复或未知键。
  */
 int wallFusionConfigLoad(const char *path, wallFusionConfig_t *cfg);
 

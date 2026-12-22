@@ -165,7 +165,7 @@ static int load_wheels(const char *dir, wheel_t **out, size_t *count)
     return (n > 0) ? 0 : -1;
 }
 
-static int interp(const wallReplayPoint_t *pts, size_t n, double t_ms, double *x, double *y)
+static int interp(const wallReplayPoint_t *pts, size_t n, double t_ms, double *x, double *z)
 {
     size_t lo = 0;
     size_t hi = n - 1;
@@ -189,13 +189,13 @@ static int interp(const wallReplayPoint_t *pts, size_t n, double t_ms, double *x
     if (pts[hi].t_ms <= pts[lo].t_ms)
     {
         *x = pts[lo].x_m;
-        *y = pts[lo].y_m;
+        *z = pts[lo].z_m;
         return 0;
     }
     {
         double u = (t_ms - pts[lo].t_ms) / (pts[hi].t_ms - pts[lo].t_ms);
         *x = pts[lo].x_m + (u * (pts[hi].x_m - pts[lo].x_m));
-        *y = pts[lo].y_m + (u * (pts[hi].y_m - pts[lo].y_m));
+        *z = pts[lo].z_m + (u * (pts[hi].z_m - pts[lo].z_m));
     }
     return 0;
 }
@@ -242,7 +242,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "读配置失败\n");
         return 1;
     }
-    if (wallReplayRun(cfg.referenceTrajectory, cfg.leverImuToBodyM, &collected, &n_c, &fusion, &n_f) != 0)
+    if (wallReplayRunConfig(&cfg, &collected, &n_c, &fusion, &n_f) != 0)
     {
         fprintf(stderr, "回放失败\n");
         return 1;
@@ -256,17 +256,17 @@ int main(int argc, char **argv)
     for (i = 0; i < n_f; i++)
     {
         double x;
-        double y;
+        double z;
         double dx;
-        double dy;
+        double dz;
 
-        if (interp(collected, n_c, fusion[i].t_ms, &x, &y) != 0)
+        if (interp(collected, n_c, fusion[i].t_ms, &x, &z) != 0)
         {
             continue;
         }
         dx = fusion[i].x_m - x;
-        dy = fusion[i].y_m - y;
-        sum_sq += (dx * dx) + (dy * dy);
+        dz = fusion[i].z_m - z;
+        sum_sq += (dx * dx) + (dz * dz);
         n_err++;
     }
 
@@ -278,7 +278,7 @@ int main(int argc, char **argv)
         double t0;
         double t1;
         double mx = 0.0;
-        double my = 0.0;
+        double mz = 0.0;
         size_t n_tail = 0;
         double worst = 0.0;
         int have = 0;
@@ -306,7 +306,7 @@ int main(int argc, char **argv)
             if ((t > (t1 - 0.4)) && (t <= t1))
             {
                 mx += fusion[k].x_m;
-                my += fusion[k].y_m;
+                mz += fusion[k].z_m;
                 n_tail++;
             }
         }
@@ -315,7 +315,7 @@ int main(int argc, char **argv)
             continue;
         }
         mx /= (double)n_tail;
-        my /= (double)n_tail;
+        mz /= (double)n_tail;
         for (size_t k = 0; k < n_f; k++)
         {
             double t = fusion[k].t_ms / 1000.0;
@@ -325,7 +325,7 @@ int main(int argc, char **argv)
             {
                 continue;
             }
-            d = hypot(fusion[k].x_m - mx, fusion[k].y_m - my);
+            d = hypot(fusion[k].x_m - mx, fusion[k].z_m - mz);
             if ((!have) || (d > worst))
             {
                 worst = d;
@@ -358,7 +358,7 @@ int main(int argc, char **argv)
     qsort(stop_dev, n_stop, sizeof(stop_dev[0]), cmp_double);
     printf("SCORE rmse_m=%.4f stop_med_cm=%.3f stop_max_cm=%.3f end_m=%.4f n_stop=%zu\n",
            sqrt(sum_sq / (double)n_err), stop_dev[n_stop / 2] * 100.0, stop_dev[n_stop - 1] * 100.0,
-           hypot(fusion[n_f - 1].x_m - collected[n_c - 1].x_m, fusion[n_f - 1].y_m - collected[n_c - 1].y_m),
+           hypot(fusion[n_f - 1].x_m - collected[n_c - 1].x_m, fusion[n_f - 1].z_m - collected[n_c - 1].z_m),
            n_stop);
 
     free(stop_dev);

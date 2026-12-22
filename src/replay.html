@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>墙面轨迹与速度</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#f3f5f7; color:#1c3040; font:14px/1.45 system-ui,"Noto Sans CJK SC",sans-serif }
+main { display:flex; flex-direction:column; height:100vh; min-height:610px; padding:16px 20px }
+header,nav,.row,.legend,.tools { display:flex; align-items:center }
+header,.row { justify-content:space-between }
+header { margin:0 2px 14px }
+header>div:first-child { min-width:0 }
+h1,h2 { margin:0; font-weight:650 }
+h1 { font-size:21px }
+h2 { font-size:16px }
+small,.hint,#source { font-size:12px; font-weight:400; color:#607282 }
+#source { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:3px; max-width:55vw }
+.legend span,.reading { display:inline-flex; align-items:center; white-space:nowrap }
+.legend span+span { margin-left:22px }
+.legend span:before,.reading:before { content:""; display:inline-block; width:18px; height:3px; margin-right:7px; border-radius:2px; background:currentColor }
+.ref { color:#245fbe }
+.est { color:#c64032 }
+.panel,nav { background:#fff; border:1px solid #dce2e7; border-radius:10px }
+nav { padding:10px 14px; margin-bottom:14px }
+button { color:#324858; border:1px solid #d6dee5; border-radius:6px; font:inherit; font-size:13px; padding:5px 10px; background:white; cursor:pointer; white-space:nowrap }
+button:hover { background:#f2f6fa; border-color:#9eafbe }
+button+button { margin-left:6px }
+#play { background:#203b51; color:white; border-color:#203b51; min-width:66px }
+#play:hover { background:#30566f }
+#seek { flex:1; min-width:55px; margin:0 16px; accent-color:#254861; cursor:pointer }
+output,time,.reading { font:13px ui-monospace,"DejaVu Sans Mono",monospace; font-variant-numeric:tabular-nums }
+#state { margin-left:12px; font-size:12px; color:#526b7d }
+#state.live { color:#007361 }
+#clock { white-space:nowrap; margin-right:14px }
+.plots { flex:1; display:flex; min-height:0 }
+.panel { min-width:0; display:flex; flex-direction:column; padding:14px 16px 10px }
+.track { flex:4 }
+.velocity { flex:6; margin-left:14px }
+.row { min-height:30px }
+.row small { margin-left:7px }
+.speedhead { flex-wrap:wrap }
+.speedhead h2 { white-space:nowrap }
+.frames { display:inline-flex; margin-left:14px; padding:2px; border-radius:7px; background:#edf2f6 }
+.frames button { padding:3px 11px; border-radius:5px; border-color:transparent; color:#476176; background:transparent }
+.frames button+button { margin-left:2px }
+.frames button:hover { background:#dee8f0 }
+.frames button[aria-pressed="true"] { background:#254861; color:white }
+.frames button:focus-visible { outline:2px solid #2466ca; outline-offset:2px }
+.details { margin:4px 0; display:flex; justify-content:space-between; flex-wrap:wrap }
+.reading:before { width:8px; height:8px; border-radius:50%; margin-right:5px }
+.reading+.reading { margin-left:14px }
+.plot { flex:1; min-height:0; position:relative; margin:6px 0 }
+canvas { position:absolute; top:0; left:0; width:100%; height:100%; display:block; touch-action:none }
+#view { cursor:grab }
+#view.panning { cursor:grabbing }
+.speed { cursor:crosshair }
+.speedrow { margin:10px 0 0; padding-top:10px; border-top:1px solid #e7ebef; flex-wrap:wrap }
+.speedrow b { font-size:15px; letter-spacing:.02em }
+.marker { pointer-events:none; position:absolute; width:1px; top:6px; bottom:29px; background:#263c4f }
+.marker:before { position:absolute; content:""; left:-4px; border:5px solid transparent; border-top:6px solid #263c4f }
+#inspect { margin-right:12px; color:#314e65 }
+.hint { padding:5px 0 2px; text-align:center }
+[hidden] { display:none !important }
+@media (min-width:781px) and (max-width:960px), (max-width:530px) {
+  .speedhead .tools { width:100%; margin-top:6px }
+  .speedhead #inspect { margin-right:auto }
+  .frames { margin-left:auto }
+}
+@media (max-width:940px) {
+  main { padding:10px }
+  .panel { padding:10px }
+  .velocity { margin-left:10px }
+  .track .details .reading { margin:2px 12px 2px 0 }
+  .legend span+span { margin-left:12px }
+}
+@media (max-width:780px) {
+  main { height:auto; min-height:0 }
+  header,.plots { display:block }
+  #source { max-width:100% }
+  .legend { margin-top:8px; font-size:13px; flex-wrap:wrap }
+  .track { height:420px }
+  .velocity { margin:10px 0 0; height:585px }
+  nav { flex-wrap:wrap; padding:8px }
+  #seek { order:1; flex-basis:100%; margin:12px 0 2px }
+  #clock { margin:0 0 0 auto }
+  #state { order:2; margin:6px 0 0 }
+  .velocity .row { flex-wrap:wrap }
+  #end { margin-left:6px }
+  .speedrow>div { margin:3px 0 }
+  .reading+.reading { margin-left:8px }
+  .row small { margin-left:3px }
+  #inspect { margin-right:5px }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>墙面轨迹与速度</h1><div id="source">@SOURCE@</div></div>
+    <div class="legend">
+      <span id="refLegend" class="ref">互补滤波 · 轮速投影积分</span>
+      <span id="estLegend" class="est">融合估计 · 车体中心</span>
+    </div>
+  </header>
+  <nav aria-label="回放控制">
+    <button id="play">暂停</button><button id="restart">回起点</button>
+    <span id="state" role="status">连接中</span>
+    <input id="seek" type="range" min="0" step="any" value="0" aria-label="回放时间">
+    <output id="clock"></output><button id="end">到末尾</button>
+  </nav>
+  <div class="plots">
+    <section class="track panel">
+      <div class="row"><h2>墙面轨迹 <small>X–Z · m</small></h2><button id="fit">复位视图</button></div>
+      <div class="details"><span class="ref reading" id="posS"></span><span class="est reading" id="posF"></span></div>
+      <div class="plot"><canvas id="view" aria-label="墙面 XZ 等比例轨迹"></canvas></div>
+      <div class="hint" id="trackHint">X 向右，Z 向上 · 滚轮缩放，拖动平移</div>
+    </section>
+    <section class="velocity panel" id="velocity">
+      <div class="row speedhead">
+        <h2>速度波形 <small>m/s</small></h2>
+        <div class="frames" role="group" aria-label="速度坐标系">
+          <button id="wallFrame" type="button" aria-pressed="true" title="墙面坐标系：向右、向上">墙面系</button>
+          <button id="bodyFrame" type="button" aria-pressed="false" title="载体坐标系：车轮正滚、朝车头">载体系</button>
+        </div>
+        <div class="tools"><time id="inspect"></time><button id="follow">跟随</button><button id="full">全时段</button></div>
+      </div>
+      <div class="row speedrow">
+        <div><b id="vxLabel">Vx</b> <small id="vxHint">水平 · 向右为正</small></div>
+        <div><span id="vxS" class="ref reading"></span><span id="vxF" class="est reading"></span></div>
+      </div>
+      <div class="plot"><canvas class="speed" id="vx" aria-label="水平速度 Vx 随时间变化"></canvas><i class="marker"></i></div>
+      <div class="row speedrow">
+        <div><b id="vzLabel">Vz</b> <small id="vzHint">垂直 · 向上为正</small></div>
+        <div><span id="vzS" class="ref reading"></span><span id="vzF" class="est reading"></span></div>
+      </div>
+      <div class="plot"><canvas class="speed" id="vz" aria-label="垂直速度 Vz 随时间变化"></canvas><i class="marker"></i></div>
+      <div class="hint">时间 (s) · 悬停读数，点击定位，滚轮缩放时间轴 · 断线表示缺少数据</div>
+    </section>
+  </div>
+</main>
+<script>
+(function () {
+'use strict';
+// [相对时间 ms, X, Z, Vx, Vz, Vxb, Vzb]，位置 m，速度 m/s，null 表示速度不可用。
+const meta = { /*METADATA*/ };
+const S = [], F = [];
+const el = id => document.getElementById(id);
+const clamp = (v,lo,hi) => Math.max(lo,Math.min(v,hi));
+const endOf = a => a.length ? a[a.length-1][0] : 0;
+const duration = meta.duration;
+const colors = ['#2466ca','#ce4233'];
+const series = [S,F], view = el('view'), seek = el('seek');
+el('source').title = el('source').textContent;
+seek.max = duration;
+if (!meta.referenceSpeed) {
+  el('refLegend').textContent = '互补滤波 · 无轮速';
+  el('vxS').hidden = el('vzS').hidden = true;
+}
+if (!meta.wheels) {
+  el('refLegend').hidden = el('posS').hidden = el('velocity').hidden = true;
+  el('estLegend').textContent = '仅 IMU 判静';
+  el('trackHint').textContent = '缺少轮速，未进行墙面定位';
+}
+function indexAt(a,t) {
+  let lo = 0, hi = a.length-1;
+  while (lo < hi) {
+    const mid = (lo+hi+1)>>1;
+    if (a[mid][0] <= t) lo = mid; else hi = mid-1;
+  }
+  return lo;
+}
+const gap = 150; // 超过 150 ms 的断帧不连线，也不插值读数。
+function sample(a,t) {
+  if (!a.length) return null;
+  const i = indexAt(a,t), p = a[i], q = a[i+1];
+  const u = q && q[0]>p[0] ? clamp((t-p[0])/(q[0]-p[0]),0,1) : 0;
+  const values = [i];
+  for (let k=1;k<=6;k++) {
+    if (k>2 && (t<a[0][0] || t>elapsed || t-endOf(a)>gap || p[k]===null ||
+        (u>0 && (q[k]===null || q[0]-p[0]>gap)))) values[k]=null;
+    else values[k] = u ? p[k]+u*(q[k]-p[k]) : p[k];
+  }
+  return values;
+}
+function surface(canvas) {
+  const w=canvas.clientWidth, h=canvas.clientHeight, ratio=window.devicePixelRatio||1;
+  const ctx=canvas.getContext('2d');
+  if (canvas.width!==Math.round(w*ratio) || canvas.height!==Math.round(h*ratio)) {
+    canvas.width=Math.round(w*ratio); canvas.height=Math.round(h*ratio);
+  }
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+  ctx.clearRect(0,0,w,h);
+  ctx.font='12px sans-serif'; ctx.textBaseline='middle'; ctx.fillStyle='#506577';
+  return {ctx,w,h};
+}
+function stepFor(span, ticks) {
+  const target=span/Math.max(1,ticks);
+  const base=Math.pow(10, Math.floor(Math.log10(target)));
+  return [1,2,2.5,5,10].find(n => n*base>=target)*base;
+}
+function grid(ctx,x,y,x2,y2,label,vertical) {
+  ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x2,y2);
+  ctx.strokeStyle=label===0?'#9dabb8':'#e4eaf0'; ctx.lineWidth=1; ctx.stroke();
+  ctx.textAlign=vertical?'center':'right';
+  ctx.fillText(String(+label.toFixed(5)),vertical?x:x-8,vertical?y2+16:y);
+}
+function dot(ctx,x,y,color) {
+  ctx.beginPath(); ctx.arc(x,y,4,0,2*Math.PI); ctx.fillStyle=color; ctx.fill();
+  ctx.strokeStyle='#fff'; ctx.lineWidth=1.4; ctx.stroke();
+}
+const bounds = {x0:0,x1:0,z0:0,z1:0};
+function resetBounds() {
+  if (zoom!==1 || panX!==0 || panY!==0) return;
+  bounds.x0=bounds.x1=bounds.z0=bounds.z1=0;
+  for (const a of series) for (const p of a) includePoint(p);
+}
+function includePoint(p) {
+  if (zoom!==1 || panX!==0 || panY!==0) return;
+  bounds.x0=Math.min(bounds.x0,p[1]); bounds.x1=Math.max(bounds.x1,p[1]);
+  bounds.z0=Math.min(bounds.z0,p[2]); bounds.z1=Math.max(bounds.z1,p[2]);
+}
+let zoom=1, panX=0, panY=0;
+function trackFrame() {
+  const w=Math.max(1,view.clientWidth-70), h=Math.max(1,view.clientHeight-48);
+  const b=bounds, scale=zoom*Math.min(w/(b.x1-b.x0+0.8),h/(b.z1-b.z0+0.8));
+  return {w,h,scale,cx:49+w/2,cy:18+h/2};
+}
+function drawTrack(t) {
+  const {ctx}=surface(view), {w,h,scale,cx,cy}=trackFrame();
+  const ox=cx+panX-(bounds.x0+bounds.x1)*scale/2;
+  const oy=cy+panY+(bounds.z0+bounds.z1)*scale/2;
+  const X=x=>ox+x*scale, Z=z=>oy-z*scale;
+  const step=stepFor(65/scale,1);
+  for (let i=Math.ceil((49-ox)/scale/step);X(i*step)<=49+w;i++)
+    grid(ctx,X(i*step),18,X(i*step),18+h,i*step,true);
+  for (let i=Math.ceil((oy-18-h)/scale/step);Z(i*step)>=18;i++)
+    grid(ctx,49,Z(i*step),49+w,Z(i*step),i*step,false);
+  ctx.textAlign='left'; ctx.fillText('Z (m)',6,7); ctx.fillText('X',w+60,h+34);
+  ctx.save(); ctx.beginPath(); ctx.rect(49,18,w,h); ctx.clip();
+  series.forEach((a,j)=>{
+    const p=sample(a,t);
+    if (!p) {el(j?'posF':'posS').textContent='X —  Z —';return;}
+    ctx.strokeStyle=colors[j]; ctx.lineWidth=1.8;
+    ctx.beginPath();
+    for (let i=0;i<=p[0];i++) ctx.lineTo(X(a[i][1]),Z(a[i][2]));
+    ctx.lineTo(X(p[1]),Z(p[2])); ctx.stroke();
+    dot(ctx,X(p[1]),Z(p[2]),colors[j]);
+    el(j?'posF':'posS').textContent='X '+p[1].toFixed(3)+'  Z '+p[2].toFixed(3);
+  });
+  ctx.restore();
+}
+const waves = [el('vx'),el('vz')];
+let speedColumn=3;
+function setSpeedFrame(body) {
+  speedColumn=body?5:3;
+  el('wallFrame').setAttribute('aria-pressed',String(!body));
+  el('bodyFrame').setAttribute('aria-pressed',String(body));
+  const names=body?['Vxb','Vzb']:['Vx','Vz'];
+  const hints=body?['滚动方向 · 车右为正','侧向 · 朝车头为正']:['水平 · 向右为正','垂直 · 向上为正'];
+  waves.forEach((canvas,j)=>{
+    el(canvas.id+'Label').textContent=names[j];
+    el(canvas.id+'Hint').textContent=hints[j];
+    canvas.setAttribute('aria-label',names[j]+' 随时间变化，'+hints[j]);
+  });
+  if (meta.referenceSpeed)
+    el('refLegend').textContent=body?'轮速积分 · 假设无侧滑':'互补滤波 · 轮速投影积分';
+  // 两套速度随点同时到达，切换不重连、不重算，也不改变时间窗口。
+  drawWaves();
+  cursor(hover===null?elapsed:hover);
+}
+const left=52, right=22, topPad=6, bottom=29;
+const liveSpan=Math.max(1,Math.min(15000,duration));
+let start=0, span=liveSpan, hover=null, following=true;
+function fraction(canvas,ev) {
+  return clamp((ev.clientX-canvas.getBoundingClientRect().left-left)/
+    Math.max(1,canvas.clientWidth-left-right),0,1);
+}
+// 仅在已收到的点中选取时间窗口；空白区域不预画后续波形。
+function drawWaves() {
+  if (!meta.wheels) return;
+  const ranges=series.map(a=>[indexAt(a,start),Math.min(a.length-1,indexAt(a,start+span)+1)]);
+  waves.forEach((canvas,j)=>{
+    const k=speedColumn+j, {ctx,w,h}=surface(canvas);
+    const width=Math.max(1,w-left-right), height=Math.max(1,h-topPad-bottom);
+    let low=-0.05, high=0.05;
+    series.forEach((a,n)=>{
+      const [from,to]=ranges[n];
+      for(let i=from;i<=to;i++) {
+        const v=a[i][k];
+        if(v!==null) {low=Math.min(v,low); high=Math.max(v,high);}
+      }
+    });
+    const unit=stepFor(high-low,8);
+    low=Math.floor(low/unit-0.1)*unit;
+    high=Math.ceil(high/unit+0.1)*unit;
+    const X=t=>left+(t-start)*width/span, Y=v=>topPad+(high-v)*height/(high-low);
+    const dt=stepFor(span/1000,width/64), dv=stepFor(high-low,height/32);
+    for(let i=Math.ceil(start/1000/dt);i*dt*1000<=start+span;i++)
+      grid(ctx,X(i*dt*1000),topPad,X(i*dt*1000),h-bottom,i*dt,true);
+    for(let i=Math.ceil(low/dv);i*dv<=high;i++)
+      grid(ctx,left,Y(i*dv),w-right,Y(i*dv),i*dv,false);
+    ctx.save(); ctx.beginPath(); ctx.rect(left,topPad,width,height); ctx.clip();
+    series.forEach((a,n)=>{
+      const [from,to]=ranges[n];
+      ctx.strokeStyle=colors[n]; ctx.lineWidth=1.45; ctx.beginPath();
+      let last=-Infinity;
+      for(let i=from;i<=to;i++) {
+        const p=a[i];
+        if(p[k]===null) {last=-Infinity;continue;}
+        if(p[0]-last>gap) ctx.moveTo(X(p[0]),Y(p[k]));
+        else ctx.lineTo(X(p[0]),Y(p[k]));
+        last=p[0];
+      }
+      ctx.stroke();
+    });
+    ctx.restore();
+  });
+}
+function cursor(t) {
+  if (!meta.wheels) return;
+  el('inspect').textContent=(hover===null?'':'查看 ')+(t/1000).toFixed(3)+' s';
+  const values=series.map(a=>sample(a,t));
+  waves.forEach((canvas,j)=>{
+    const marker=canvas.nextElementSibling;
+    marker.hidden=t<start || t>start+span;
+    marker.style.left=(left+(t-start)/span*(canvas.clientWidth-left-right))+'px';
+    values.forEach((p,n)=>{
+      const v=p?p[speedColumn+j]:null;
+      el(canvas.id+(n?'F':'S')).textContent=v===null?'—':Math.abs(v)<0.0005?'0.000':v.toFixed(3);
+    });
+  });
+}
+let elapsed=0, stream=null, playing=false, renderPending=false, seekTimer=0;
+function clock(t) {
+  const ms=Math.floor(t/10);
+  const two=v=>v<10?'0'+v:String(v);
+  return two(Math.floor(ms/6000))+':'+two(Math.floor(ms/100)%60)+'.'+two(ms%100);
+}
+function draw() {
+  renderPending=false;
+  if (following) start=clamp(elapsed-0.92*span,0,Math.max(0,duration-span));
+  if (hover!==null && hover<start) hover=null;
+  drawTrack(elapsed);
+  drawWaves();
+  cursor(hover===null?elapsed:hover);
+  if (seekTimer) return;
+  el('clock').textContent=clock(elapsed)+' / '+clock(duration);
+  el('play').textContent=playing?'暂停':elapsed>=duration?'重播':'继续';
+  seek.value=elapsed;
+}
+function queueDraw() {
+  if (!renderPending) {
+    renderPending=true;
+    requestAnimationFrame(draw);
+  }
+}
+function stop() {
+  clearTimeout(seekTimer);
+  seekTimer=0;
+  if (stream) stream.close();
+  stream=null;
+  playing=false;
+}
+function status(text) {
+  el('state').textContent=text;
+  el('state').classList.toggle('live',playing);
+}
+function pause() {
+  stop();
+  status('已暂停');
+  draw();
+}
+function locate(t,run) {
+  stop();
+  hover=null;
+  const target=clamp(t,0,duration);
+  if (!following && (target<start || target>start+span))
+    start=clamp(target-span/2,0,Math.max(0,duration-span));
+  // 后退时立即丢弃超出目标时刻的点，缩放、悬停和重绘也不会露出未来数据。
+  if (target<elapsed || target===0) {
+    for(const a of series) while (a.length && endOf(a)>target) a.pop();
+    elapsed=target;
+    resetBounds();
+    draw();
+    if(!run) {status('已暂停');return;}
+  }
+  playing=run;
+  status(run?'连接中':'定位中');
+  draw();
+  const source=new EventSource('/stream?at='+target+'&play='+(run?1:0));
+  stream=source;
+  let first=true;
+  function fail(message) {
+    if(stream!==source) return;
+    stop(); status(message); draw();
+  }
+  source.addEventListener('failure',ev=>fail(ev.data));
+  source.onerror=()=>fail('连接中断，点击继续重试');
+  source.onmessage=ev=>{
+    if(stream!==source) return;
+    let batch;
+    try {batch=JSON.parse(ev.data);} catch (err) {fail('回放数据异常');return;}
+    // 新连接的首批包含到目标时刻的历史，随后只有本次新解算的点。
+    if(first) {
+      S.length=F.length=0;
+      resetBounds();
+      first=false;
+      status('在线解算 · 1×');
+    }
+    for(const p of batch.s) {S.push(p);includePoint(p);}
+    for(const p of batch.f) {F.push(p);includePoint(p);}
+    elapsed=batch.t;
+    if(batch.done) {
+      stop();
+      status(elapsed>=duration?'已完成':'已暂停');
+    }
+    queueDraw();
+  };
+}
+el('play').onclick=()=>playing?pause():locate(elapsed>=duration?0:elapsed,true);
+el('restart').onclick=()=>locate(0,false);
+el('end').onclick=()=>locate(duration,false);
+seek.oninput=()=>{
+  const t=Number(seek.value);
+  stop(); status('定位中');
+  el('clock').textContent=clock(t)+' / '+clock(duration);
+  seekTimer=setTimeout(()=>locate(t,false),85);
+};
+el('fit').onclick=()=>{zoom=1; panX=panY=0; resetBounds();draw();};
+el('wallFrame').onclick=()=>setSpeedFrame(false);
+el('bodyFrame').onclick=()=>setSpeedFrame(true);
+el('full').onclick=()=>{following=false;start=0;span=Math.max(1,duration);hover=null;draw();};
+el('follow').onclick=()=>{following=true;span=liveSpan;hover=null;draw();};
+window.addEventListener('pagehide',stop);
+function factor(ev) {
+  ev.preventDefault();
+  return Math.exp(-ev.deltaY*(ev.deltaMode===1?16:ev.deltaMode===2?500:1)*0.0015);
+}
+view.addEventListener('wheel',ev=>{
+  const b=view.getBoundingClientRect(), {cx,cy}=trackFrame();
+  const x=ev.clientX-b.left-cx, y=ev.clientY-b.top-cy;
+  const next=clamp(zoom*factor(ev),0.25,40);
+  panX=x-(x-panX)*next/zoom; panY=y-(y-panY)*next/zoom;
+  zoom=next; drawTrack(elapsed);
+},{passive:false});
+let drag=null;
+view.onmousedown=ev=>{
+  if(ev.button!==0) return;
+  drag=[ev.clientX-panX,ev.clientY-panY]; view.classList.add('panning');
+};
+window.addEventListener('mousemove',ev=>{
+  if(!drag) return;
+  panX=ev.clientX-drag[0]; panY=ev.clientY-drag[1]; drawTrack(elapsed);
+});
+window.addEventListener('mouseup',()=>{drag=null;view.classList.remove('panning');});
+waves.forEach(canvas=>{
+  canvas.onmousemove=ev=>{
+    if(drag) return;
+    const t=start+fraction(canvas,ev)*span;
+    hover=t<=elapsed?t:null;
+    cursor(hover===null?elapsed:hover);
+  };
+  canvas.onmouseleave=()=>{hover=null;cursor(elapsed);};
+  canvas.onclick=ev=>locate(start+fraction(canvas,ev)*span,false);
+  canvas.addEventListener('wheel',ev=>{
+    following=false;
+    const f=fraction(canvas,ev), anchor=start+f*span;
+    span=clamp(span/factor(ev),Math.min(250,duration||1),duration||1);
+    start=clamp(anchor-f*span,0,Math.max(0,duration-span));
+    hover=start+f*span<=elapsed?start+f*span:null;
+    draw();
+  },{passive:false});
+});
+window.addEventListener('resize',queueDraw);
+draw(); locate(0,true);
+})();
+</script>
+</body>
+</html>

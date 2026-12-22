@@ -17,9 +17,9 @@ enum
 {
     IX_YAW = 0,
     IX_VX = 1,
-    IX_VY = 2,
+    IX_VZ = 2,
     IX_X = 3,
-    IX_Y = 4,
+    IX_Z = 4,
     IX_BAR = 5,
     IX_BAF = 6,
     IX_BG = 7,
@@ -62,8 +62,38 @@ static bool rpmPairOk(const wallFusionInput_t *in)
            isfinite((double)in->leftOutputRpm) && isfinite((double)in->rightOutputRpm);
 }
 
+static void resetObservationTimers(wallFusionState_t *s)
+{
+    s->sinceWheelS = s->sinceNhcS = s->sinceGravityS = 0.0f;
+}
+
+/* 保留不等步长跨过周期边界的余量。到期即消耗本周期，不因观测被拒而重试。 */
+static bool consumePeriod(float *elapsedS, float hz)
+{
+    const float periodS = 1.0f / hz;
+    if (*elapsedS + 1.0e-4f < periodS)
+        return false;
+    *elapsedS = fmaxf(*elapsedS - periodS, 0.0f);
+    return true;
+}
+
+static void clearNhcWindow(wallFusionState_t *s)
+{
+    s->nhcWindowStarted = false;
+    s->nhcStableS = 0.0;
+}
+
+static void clearGapWindow(wallFusionState_t *s)
+{
+    s->gapStableStarted = false;
+    s->gapStableS = 0.0;
+    s->gapAccRightSum = s->gapAccForwardSum = 0.0;
+}
+
 static void freezeOutput(wallFusionState_t *s)
 {
+    clearNhcWindow(s);
+    clearGapWindow(s);
     s->out.valid = false;
     s->out.vMps = 0.0f;
     s->out.vRightMps = 0.0f;
@@ -71,45 +101,31 @@ static void freezeOutput(wallFusionState_t *s)
     s->out.dthetaResidRads = 0.0f;
 }
 
-static void lowpassInPlane(wallFusionState_t *s, float accRight, float accForward, float dtS,
-                           float *outRight, float *outForward)
-{
-    float a;
-
-    if ((!s->haveAccLp) || (dtS <= 0.0f))
-    {
-        s->accLpRight = accRight;
-        s->accLpForward = accForward;
-        s->haveAccLp = true;
-        *outRight = accRight;
-        *outForward = accForward;
-        return;
-    }
-
-    a = dtS / (WALL_FUSION_ACC_LP_TAU_S + dtS);
-    if (a > 1.0f)
-    {
-        a = 1.0f;
-    }
-    s->accLpRight += a * (accRight - s->accLpRight);
-    s->accLpForward += a * (accForward - s->accLpForward);
-    *outRight = s->accLpRight;
-    *outForward = s->accLpForward;
-}
-
 static void setP0(wallFusionState_t *s)
 {
     memset(s->p, 0, sizeof(s->p));
     s->p[IX_YAW][IX_YAW] = (double)WALL_FUSION_P0_YAW_RAD * (double)WALL_FUSION_P0_YAW_RAD;
     s->p[IX_VX][IX_VX] = (double)WALL_FUSION_P0_V_MPS * (double)WALL_FUSION_P0_V_MPS;
-    s->p[IX_VY][IX_VY] = (double)WALL_FUSION_P0_V_MPS * (double)WALL_FUSION_P0_V_MPS;
+    s->p[IX_VZ][IX_VZ] = (double)WALL_FUSION_P0_V_MPS * (double)WALL_FUSION_P0_V_MPS;
     s->p[IX_X][IX_X] = (double)WALL_FUSION_P0_P_M * (double)WALL_FUSION_P0_P_M;
-    s->p[IX_Y][IX_Y] = (double)WALL_FUSION_P0_P_M * (double)WALL_FUSION_P0_P_M;
+    s->p[IX_Z][IX_Z] = (double)WALL_FUSION_P0_P_M * (double)WALL_FUSION_P0_P_M;
     s->p[IX_BAR][IX_BAR] = (double)WALL_FUSION_P0_BA_MPS2 * (double)WALL_FUSION_P0_BA_MPS2;
     s->p[IX_BAF][IX_BAF] = (double)WALL_FUSION_P0_BA_MPS2 * (double)WALL_FUSION_P0_BA_MPS2;
     s->p[IX_BG][IX_BG] = (double)WALL_FUSION_P0_BG_RADPS * (double)WALL_FUSION_P0_BG_RADPS;
     s->p[IX_SL][IX_SL] = (double)WALL_FUSION_P0_SCALE * (double)WALL_FUSION_P0_SCALE;
     s->p[IX_SR][IX_SR] = (double)WALL_FUSION_P0_SCALE * (double)WALL_FUSION_P0_SCALE;
+}
+
+wallFusionNhc_t wallFusionNhcDefaults(void)
+{
+    return (wallFusionNhc_t){
+        .rejectU = WALL_FUSION_NHC_REJECT_U,
+        .recoveryU = WALL_FUSION_NHC_RECOVERY_U,
+        .recoveryS = WALL_FUSION_NHC_RECOVERY_S,
+        .varMin = WALL_FUSION_NHC_VAR_MIN,
+        .stdMps = WALL_FUSION_R_NHC_MPS,
+        .rollbackS = WALL_FUSION_NHC_ROLLBACK_S,
+    };
 }
 
 int wallFusionInit(wallFusionState_t *s)
@@ -119,6 +135,10 @@ int wallFusionInit(wallFusionState_t *s)
         return WALL_FUSION_EINVAL;
     }
     memset(s, 0, sizeof(*s));
+    s->nhc = wallFusionNhcDefaults();
+    s->tiltAccMaxMps2 = WALL_FUSION_TILT_ACC_MAX_MPS2;
+    s->gapParams.stableS = WALL_FUSION_IMU_RECOVERY_S;
+    s->gapParams.accToleranceMps2 = WALL_FUSION_IMU_RECOVERY_ACC_MPS2;
     setP0(s);
     return WALL_FUSION_OK;
 }
@@ -128,8 +148,6 @@ int wallFusionAlign(wallFusionState_t *s, const float accMps2[3], const float le
     float body[3];
     bool lock = false;
     float yaw = 0.0f;
-    float c;
-    float sn;
 
     if ((s == NULL) || (accMps2 == NULL) || (leverImuToBodyM == NULL))
     {
@@ -150,7 +168,7 @@ int wallFusionAlign(wallFusionState_t *s, const float accMps2[3], const float le
     {
         return WALL_FUSION_EINVAL;
     }
-    if (wallFusionGravityFromAcc(body[0], body[1], &lock, &yaw) != WALL_FUSION_OK)
+    if (wallFusionGravityFromAcc(body[0], body[2], &lock, &yaw) != WALL_FUSION_OK)
     {
         return WALL_FUSION_EINVAL;
     }
@@ -159,14 +177,18 @@ int wallFusionAlign(wallFusionState_t *s, const float accMps2[3], const float le
         return WALL_FUSION_UNAVAILABLE;
     }
 
-    c = cosf(yaw);
-    sn = sinf(yaw);
-    /* 车体中心在原点。IMU 是杆臂的反号：x = -(ℓ前 cosθ − ℓ右 sinθ)。顶轴不进切平面。 */
-    s->out.xM = (-leverImuToBodyM[1] * c) + (leverImuToBodyM[0] * sn);
-    s->out.yM = (-leverImuToBodyM[1] * sn) - (leverImuToBodyM[0] * c);
+    /* 车体中心放在原点，IMU 位置是旋转后杆臂的反向量。 */
+    wallFusionRotateXZ(yaw, -leverImuToBodyM[0], -leverImuToBodyM[1], &s->out.xM, &s->out.zM);
+    s->out.yM = 0.0f;
     s->out.yawRad = yaw;
+    s->gravityRight = body[0];
+    s->gravityForward = body[2];
+    s->imuRecovering = false;
+    resetObservationTimers(s);
+    clearGapWindow(s);
+    clearNhcWindow(s);
     s->nomVx = 0.0f;
-    s->nomVy = 0.0f;
+    s->nomVz = 0.0f;
     s->out.vMps = 0.0f;
     s->out.vRightMps = 0.0f;
     s->out.gravityLock = true;
@@ -177,23 +199,27 @@ int wallFusionAlign(wallFusionState_t *s, const float accMps2[3], const float le
     return WALL_FUSION_OK;
 }
 
-int wallFusionMapBody(const float in3[3], float outRfu[3])
+int wallFusionMapBody(const float in3[3], float outBody[3])
 {
-    if ((in3 == NULL) || (outRfu == NULL))
+    if ((in3 == NULL) || (outBody == NULL))
     {
         return WALL_FUSION_EINVAL;
     }
 
-    outRfu[0] = (float)WALL_FUSION_SIGN_RIGHT * in3[WALL_FUSION_IDX_RIGHT];
-    outRfu[1] = (float)WALL_FUSION_SIGN_FORWARD * in3[WALL_FUSION_IDX_FORWARD];
-    outRfu[2] = (float)WALL_FUSION_SIGN_UP * in3[WALL_FUSION_IDX_UP];
+    outBody[0] = (float)WALL_FUSION_SIGN_RIGHT * in3[WALL_FUSION_IDX_RIGHT];
+    outBody[1] = (float)WALL_FUSION_SIGN_IN * in3[WALL_FUSION_IDX_IN];
+    outBody[2] = (float)WALL_FUSION_SIGN_FORWARD * in3[WALL_FUSION_IDX_FORWARD];
     return WALL_FUSION_OK;
+}
+
+static bool gravityUsable(float norm)
+{
+    return norm >= WALL_FUSION_ACC_MIN_G * WALL_FUSION_G_MPS2 &&
+           norm <= WALL_FUSION_ACC_MAX_G * WALL_FUSION_G_MPS2;
 }
 
 int wallFusionGravityFromAcc(float accRight, float accForward, bool *lock, float *yawRad)
 {
-    float nxy;
-
     if ((lock == NULL) || (yawRad == NULL))
     {
         return WALL_FUSION_EINVAL;
@@ -206,15 +232,14 @@ int wallFusionGravityFromAcc(float accRight, float accForward, bool *lock, float
         return WALL_FUSION_OK;
     }
 
-    nxy = sqrtf((accRight * accRight) + (accForward * accForward));
-    if ((nxy < (WALL_FUSION_ACC_MIN_G * WALL_FUSION_G_MPS2)) ||
-        (nxy > (WALL_FUSION_ACC_MAX_G * WALL_FUSION_G_MPS2)))
+    const float norm = sqrtf(accRight * accRight + accForward * accForward);
+    if (!gravityUsable(norm))
     {
         return WALL_FUSION_OK;
     }
 
     /* 朝上为 0，顺时针朝右为 +π/2。与 wall_odom 的 atan2(−a_x, a_z) 相同。 */
-    *yawRad = atan2f(-accRight / nxy, accForward / nxy);
+    *yawRad = atan2f(-accRight / norm, accForward / norm);
     *lock = true;
     return WALL_FUSION_OK;
 }
@@ -241,22 +266,26 @@ int wallFusionDsFromRotorDelta(int32_t dCounts, float gearRatio, float c610Sign,
     return WALL_FUSION_OK;
 }
 
-int wallFusionLateralNhc(float dsForward, float yawRad, float *dxM, float *dyM)
+static void rotateXZ(float c, float sn, float bodyX, float bodyZ, float *wallX, float *wallZ)
 {
-    float c;
-    float sn;
-    const float dsRight = 0.0f;
+    *wallX = c * bodyX + sn * bodyZ;
+    *wallZ = c * bodyZ - sn * bodyX;
+}
 
-    if ((dxM == NULL) || (dyM == NULL) || !isfinite((double)dsForward) ||
+void wallFusionRotateXZ(float yawRad, float bodyX, float bodyZ, float *wallX, float *wallZ)
+{
+    rotateXZ(cosf(yawRad), sinf(yawRad), bodyX, bodyZ, wallX, wallZ);
+}
+
+int wallFusionLateralNhc(float dsForward, float yawRad, float *dxM, float *dzM)
+{
+    if ((dxM == NULL) || (dzM == NULL) || !isfinite((double)dsForward) ||
         !isfinite((double)yawRad))
     {
         return WALL_FUSION_EINVAL;
     }
 
-    c = cosf(yawRad);
-    sn = sinf(yawRad);
-    *dxM = (dsForward * c) - (dsRight * sn);
-    *dyM = (dsForward * sn) + (dsRight * c);
+    wallFusionRotateXZ(yawRad, dsForward, 0.0f, dxM, dzM);
     return WALL_FUSION_OK;
 }
 
@@ -327,12 +356,12 @@ static void inject(wallFusionState_t *s, const double dx[WALL_FUSION_NX])
 {
     s->out.yawRad = wrapPi(s->out.yawRad + (float)dx[IX_YAW]);
     s->nomVx += (float)dx[IX_VX];
-    s->nomVy += (float)dx[IX_VY];
+    s->nomVz += (float)dx[IX_VZ];
     s->out.xM += (float)dx[IX_X];
-    s->out.yM += (float)dx[IX_Y];
+    s->out.zM += (float)dx[IX_Z];
     s->baRight += (float)dx[IX_BAR];
     s->baForward += (float)dx[IX_BAF];
-    s->bgUp += (float)dx[IX_BG];
+    s->bgIn += (float)dx[IX_BG];
     s->scaleLeft += (float)dx[IX_SL];
     s->scaleRight += (float)dx[IX_SR];
     if (s->scaleLeft > 0.3f)
@@ -353,7 +382,23 @@ static void inject(wallFusionState_t *s, const double dx[WALL_FUSION_NX])
     }
 }
 
-static void kalmanScalar(wallFusionState_t *s, const double h[WALL_FUSION_NX], double innov, double r)
+static bool biasCorrectionOk(float prior, double delta, double gain, double sigmaInnov,
+                             double maxBias, double minStep, double maxStep)
+{
+    /* Δb = Kb·ν，修正量的标准差是 |Kb|·√S。门限只依赖修正前的信息。 */
+    const double adaptive = WALL_FUSION_BIAS_GATE_SIGMA * fabs(gain) * sigmaInnov;
+    const double stepLimit = fmin(maxStep, fmax(minStep, adaptive));
+    if (!isfinite(delta) || !isfinite(adaptive) || fabs(delta) > stepLimit)
+    {
+        return false;
+    }
+    /* 与 inject 的 float 累加精度保持一致。 */
+    const float candidate = prior + (float)delta;
+    return isfinite(candidate) && fabsf(candidate) <= maxBias;
+}
+
+static bool kalmanScalar(wallFusionState_t *s, const double h[WALL_FUSION_NX], double innov, double r,
+                         bool rollVelocityOnly)
 {
     double ph[WALL_FUSION_NX];
     double k[WALL_FUSION_NX];
@@ -368,7 +413,7 @@ static void kalmanScalar(wallFusionState_t *s, const double h[WALL_FUSION_NX], d
 
     if (!isfinite(innov) || !isfinite(r) || (r <= 0.0))
     {
-        return;
+        return false;
     }
     for (i = 0; i < WALL_FUSION_NX; i++)
     {
@@ -382,13 +427,42 @@ static void kalmanScalar(wallFusionState_t *s, const double h[WALL_FUSION_NX], d
     }
     if (!isfinite(sVar) || (sVar < 1.0e-12))
     {
-        return;
+        return false;
     }
     for (i = 0; i < WALL_FUSION_NX; i++)
     {
         /* 静止时锁定位姿，Joseph 更新使用相同的受限增益。 */
-        k[i] = (s->stationary && (i == IX_X || i == IX_Y || i == IX_YAW)) ? 0.0 : ph[i] / sVar;
+        k[i] = (s->stationary && (i == IX_X || i == IX_Z || i == IX_YAW)) ? 0.0 : ph[i] / sVar;
+    }
+    if (rollVelocityOnly)
+    {
+        /* 侧滑时只保留速度增益沿滚向 e 的投影。状态注入和 Joseph 更新必须共用这个 K。 */
+        const double ex = cos(s->out.yawRad);
+        const double ez = -sin(s->out.yawRad);
+        const double kRoll = ex * k[IX_VX] + ez * k[IX_VZ];
+        k[IX_VX] = ex * kRoll;
+        k[IX_VZ] = ez * kRoll;
+    }
+    for (i = 0; i < WALL_FUSION_NX; i++)
+    {
         dx[i] = k[i] * innov;
+    }
+    /* 在写入 P 和名义状态之前统一判断，拒绝时保留本条观测前的完整先验。 */
+    const double sigmaInnov = sqrt(sVar);
+    const bool accelOk =
+        biasCorrectionOk(s->baRight, dx[IX_BAR], k[IX_BAR], sigmaInnov, WALL_FUSION_BA_MAX_MPS2,
+                         WALL_FUSION_BA_STEP_MIN_MPS2, WALL_FUSION_BA_STEP_MAX_MPS2) &&
+        biasCorrectionOk(s->baForward, dx[IX_BAF], k[IX_BAF], sigmaInnov, WALL_FUSION_BA_MAX_MPS2,
+                         WALL_FUSION_BA_STEP_MIN_MPS2, WALL_FUSION_BA_STEP_MAX_MPS2);
+    const bool gyroOk =
+        biasCorrectionOk(s->bgIn, dx[IX_BG], k[IX_BG], sigmaInnov, WALL_FUSION_BG_MAX_RADPS,
+                         WALL_FUSION_BG_STEP_MIN_RADPS, WALL_FUSION_BG_STEP_MAX_RADPS);
+    if (!accelOk || !gyroOk)
+    {
+        ++s->biasRejected;
+        s->biasAccelRejected += !accelOk;
+        s->biasGyroRejected += !gyroOk;
+        return false;
     }
     for (i = 0; i < WALL_FUSION_NX; i++)
     {
@@ -424,6 +498,7 @@ static void kalmanScalar(wallFusionState_t *s, const double h[WALL_FUSION_NX], d
     memcpy(s->p, pn, sizeof(pn));
     symmetrizeP(s->p);
     inject(s, dx);
+    return true;
 }
 
 static double hph(const wallFusionState_t *s, const double h[WALL_FUSION_NX])
@@ -444,28 +519,15 @@ static double hph(const wallFusionState_t *s, const double h[WALL_FUSION_NX])
     return quad;
 }
 
-/// 杨元喜 IGG3。与 hull_ekf.cpp 的 igg3_lambda 相同，|vt|≥k1 时返回 1e6。
-static double igg3Lambda(double vt)
+/// 轮速 IGG3 观测方差放大系数。调用方先处理大残差。
+static double igg3Lambda(double vt, double k0, double k1)
 {
-    double span;
-    double slope;
-
-    vt = fabs(vt);
-    if (vt <= WALL_FUSION_IGG3_K0)
+    if (vt <= k0)
     {
         return 1.0;
     }
-    if ((WALL_FUSION_IGG3_K1 <= WALL_FUSION_IGG3_K0) || (vt >= WALL_FUSION_IGG3_K1))
-    {
-        return 1.0e6;
-    }
-    span = WALL_FUSION_IGG3_K1 - vt;
-    if (span < 1.0e-6)
-    {
-        return 1.0e6;
-    }
-    slope = (WALL_FUSION_IGG3_K1 - WALL_FUSION_IGG3_K0) / span;
-    return (vt / WALL_FUSION_IGG3_K0) * slope * slope;
+    const double slope = (k1 - k0) / (k1 - vt);
+    return (vt / k0) * slope * slope;
 }
 
 static double robustWheelR(const wallFusionState_t *s, const double h[WALL_FUSION_NX], double innov, double r)
@@ -476,7 +538,10 @@ static double robustWheelR(const wallFusionState_t *s, const double h[WALL_FUSIO
     if (qii > 1.0e-12)
     {
         vt = fabs(innov) / sqrt(qii);
-        r *= igg3Lambda(vt);
+        /* 保持原轮速 IGG3 的大残差处理。 */
+        r *= (WALL_FUSION_IGG3_K1 - vt < 1.0e-6)
+                 ? 1.0e6
+                 : igg3Lambda(vt, WALL_FUSION_IGG3_K0, WALL_FUSION_IGG3_K1);
     }
     return r;
 }
@@ -577,45 +642,226 @@ static bool detectStop(wallFusionState_t *s, bool imuOk, const float acc[3],
      * 仅维持已确认的静止，或保护刚对准后的首个 GLRT 窗口。 */
     bool starting = s->aligned && s->out.seq < WALL_FUSION_ZV_WS;
     bool vibration = imuOk && s->out.gravityLock && (s->stationary || starting) &&
-                     fabsf(gyro[2]) < WALL_FUSION_HOLD_YAW_RADPS &&
+                     fabsf(gyro[1]) < WALL_FUSION_HOLD_YAW_RADPS &&
                      norm3(gyro) < WALL_FUSION_HOLD_GYRO_RADPS &&
                      fabs(norm3(acc) - WALL_FUSION_G_MPS2) < WALL_FUSION_HOLD_ACC_MPS2;
     return s->odoDtS + 1.0e-6f >= WALL_FUSION_ZV_ODT_S ||
-           (imuOk && (quiet || hold || vibration) && hypotf(s->nomVx, s->nomVy) < WALL_FUSION_ZVU_MAX_MPS);
+           (imuOk && (quiet || hold || vibration) && hypotf(s->nomVx, s->nomVz) < WALL_FUSION_ZVU_MAX_MPS);
 }
 
-static void wallToBody(float yaw, float vx, float vy, float *vForward, float *vRight)
+static void wallToBody(float yaw, float vx, float vz, float *vForward, float *vRight)
 {
     float c = cosf(yaw);
     float sn = sinf(yaw);
 
-    *vForward = (vx * c) + (vy * sn);
-    *vRight = (-vx * sn) + (vy * c);
+    /* 正滚沿 +Xb，面向正滚方向时右侧为 −Zb。 */
+    *vForward = vx * c - vz * sn;
+    *vRight = -vx * sn - vz * c;
 }
 
-int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
+/* 每次都用本拍的先验。检测与恢复共用残差定义，不共用判决门限。 */
+static double nhcChi2(const wallFusionState_t *s, double h[WALL_FUSION_NX], double *innov)
+{
+    const double minVar = s->nhc.varMin;
+    h[IX_VX] = -sinf(s->out.yawRad);
+    h[IX_VZ] = -cosf(s->out.yawRad);
+    *innov = -(h[IX_VX] * s->nomVx + h[IX_VZ] * s->nomVz);
+    const double var = hph(s, h);
+    if (!isfinite(*innov) || !isfinite(var) || var < 0.0 || !isfinite(minVar) || minVar <= 0.0)
+    {
+        return NAN;
+    }
+    return (*innov) * (*innov) / fmax(var, minVar);
+}
+
+static void updateNhc(wallFusionState_t *s)
+{
+    const double limit = s->nhc.rejectU;
+    const double r = (double)s->nhc.stdMps * s->nhc.stdMps;
+    double h[WALL_FUSION_NX] = {0};
+    double innov;
+    const double chi2 = nhcChi2(s, h, &innov);
+    if (!isfinite(chi2) || !isfinite(limit) || limit <= 0.0)
+    {
+        ++s->nhcRejected;
+        return;
+    }
+
+    /* 超限当拍不注入零侧速，保留轮速更新后的状态和 P。 */
+    if (chi2 > limit * limit)
+    {
+        s->nhcSuspended = true;
+        clearNhcWindow(s);
+        ++s->nhcRejected;
+        return;
+    }
+
+    /* 门限内的零偏保护拒绝不触发侧滑暂停。 */
+    if (!kalmanScalar(s, h, innov, r, false))
+    {
+        ++s->nhcRejected;
+    }
+    else
+    {
+        ++s->nhcAccepted;
+    }
+}
+
+/* 暂停期逐个 IMU 步检查，避免漏掉两个 NHC 时刻之间的超限。
+ * 首个合格样本只标记起点，不能把前一个未知区间算作合格。 */
+static bool nhcRecoveryReady(wallFusionState_t *s, float dtS, bool imuOk)
+{
+    const double limit = s->nhc.recoveryU;
+    double h[WALL_FUSION_NX] = {0};
+    double innov;
+    const double chi2 = nhcChi2(s, h, &innov);
+    if (!imuOk || !isfinite(chi2) || !isfinite(limit) || limit <= 0 || chi2 >= limit * limit)
+    {
+        clearNhcWindow(s);
+        return false;
+    }
+    if (s->nhcWindowStarted)
+    {
+        s->nhcStableS += dtS;
+    }
+    s->nhcWindowStarted = true;
+    return s->nhcStableS + 1.0e-7 >= s->nhc.recoveryS;
+}
+
+/* 以最终航向做一次车体轴重置。e 是滚向 +Xb 在墙面 XZ 内的单位向量。
+ * 保留 eᵀv、eᵀPvv e 和滚向与其他状态的互协方差，正交分量恢复初值。 */
+static void recoverNhc(wallFusionState_t *s)
+{
+    const double ex = cos(s->out.yawRad);
+    const double ez = -sin(s->out.yawRad);
+    const double roll = ex * s->nomVx + ez * s->nomVz;
+    const double pRoll = ex * ex * s->p[IX_VX][IX_VX] + ez * ez * s->p[IX_VZ][IX_VZ] +
+                         2.0 * ex * ez * s->p[IX_VX][IX_VZ];
+    const double pSide = (double)WALL_FUSION_P0_V_MPS * WALL_FUSION_P0_V_MPS;
+
+    s->nomVx = (float)(ex * roll);
+    s->nomVz = (float)(ez * roll);
+    s->baForward = 0.0f;  /* 侧向是 −Zb，配置中标注的前轴就是 Zb。 */
+    for (int i = 0; i < WALL_FUSION_NX; ++i)
+    {
+        s->p[IX_BAF][i] = 0.0;
+        s->p[i][IX_BAF] = 0.0;
+        if (i != IX_VX && i != IX_VZ && i != IX_BAF)
+        {
+            const double cross = ex * s->p[IX_VX][i] + ez * s->p[IX_VZ][i];
+            s->p[IX_VX][i] = s->p[i][IX_VX] = ex * cross;
+            s->p[IX_VZ][i] = s->p[i][IX_VZ] = ez * cross;
+        }
+    }
+    s->p[IX_BAF][IX_BAF] = (double)WALL_FUSION_P0_BA_MPS2 * WALL_FUSION_P0_BA_MPS2;
+    s->p[IX_VX][IX_VX] = ex * ex * pRoll + ez * ez * pSide;
+    s->p[IX_VZ][IX_VZ] = ez * ez * pRoll + ex * ex * pSide;
+    s->p[IX_VX][IX_VZ] = s->p[IX_VZ][IX_VX] = ex * ez * (pRoll - pSide);
+    s->nhcSuspended = false;
+    clearNhcWindow(s);
+    ++s->nhcRecovered;
+}
+
+static void latchGapTilt(wallFusionState_t *s)
+{
+    bool lock;
+    wallFusionGravityFromAcc(s->gravityRight, s->gravityForward, &lock, &s->gapTiltRad);
+    if (!lock) s->gapTiltRad = NAN;
+}
+
+/* 首个合格样本只标记起点，不能把此前缺失或受冲击的时间计入稳定窗。
+ * 窗口均值只用于判稳，不送入倾角观测或速度预测。 */
+static bool gapRecoveryReady(wallFusionState_t *s, const float acc[3], bool imuOk, float dt)
+{
+    const float norm = hypotf(acc[0], acc[2]);
+    if (!imuOk || !gravityUsable(norm) || fabsf(norm - WALL_FUSION_G_MPS2) > s->gapParams.accToleranceMps2)
+    {
+        clearGapWindow(s);
+        return false;
+    }
+    if (!s->gapStableStarted)
+    {
+        s->gapStableStarted = true;
+        return false;
+    }
+    s->gapStableS += dt;
+    s->gapAccRightSum += (double)acc[0] * dt;
+    s->gapAccForwardSum += (double)acc[2] * dt;
+    if (s->gapStableS + 1e-7 < s->gapParams.stableS)
+        return false;
+
+    const float right = (float)(s->gapAccRightSum / s->gapStableS);
+    const float forward = (float)(s->gapAccForwardSum / s->gapStableS);
+    clearGapWindow(s);
+    return gravityUsable(hypotf(right, forward));
+}
+
+/* 缺口及恢复期均不做惯性预测。缺口前的倾角只用于投影，不改变滤波航向。 */
+static void projectWheelGap(wallFusionState_t *s, float dt, float dsL, float dsR,
+                            const float acc[3], bool imuOk)
+{
+    clearNhcWindow(s);
+    resetObservationTimers(s);
+    s->zvFill = 0;
+    s->imuMotionS = 0.0f;
+    s->out.gravityLock = isfinite(s->gapTiltRad);
+    const float speed = (0.5f * dsL + 0.5f * dsR) / dt;
+    if (!s->out.gravityLock || !isfinite(speed))
+    {
+        s->odoDtS = 0.0f;
+        s->stationary = false;
+        freezeOutput(s);
+        return;
+    }
+
+    /* 满窗这一拍仍只走一次轮程。沿滤波航向重建有符号滚速，使交接
+     * 时侧速严格归零，不把两种倾角的差异当作侧滑带入下一拍。 */
+    const bool handoff = gapRecoveryReady(s, acc, imuOk, dt);
+    if (handoff) s->imuRecovering = false;
+    const float tilt = handoff ? s->out.yawRad : s->gapTiltRad;
+    wallFusionRotateXZ(tilt, speed, 0.0f, &s->nomVx, &s->nomVz);
+    s->out.xM += dt * s->nomVx;
+    s->out.zM += dt * s->nomVz;
+    s->odoDtS = dsL == 0.0f && dsR == 0.0f ? fminf(s->odoDtS + dt, WALL_FUSION_ZV_ODT_S) : 0.0f;
+    s->stationary = s->odoDtS + 1.0e-6f >= WALL_FUSION_ZV_ODT_S;
+    s->out.omegaRads = s->out.dthetaResidRads = 0.0f;
+    wallToBody(s->out.yawRad, s->nomVx, s->nomVz, &s->out.vMps, &s->out.vRightMps);
+    if (handoff) s->out.vRightMps = 0.0f;
+    s->out.valid = true;
+
+    /* 两轴速度由轮速重置，不沿用断帧前的速度互协方差。以单轮速度
+     * 方差保守建模，位置增量和末速共用同一份噪声，保留其余状态。 */
+    const double var = (double)WALL_FUSION_R_WHEEL_MPS * WALL_FUSION_R_WHEEL_MPS;
+    for (int k = 0; k < 2; ++k)
+    {
+        const int v = IX_VX + k, p = IX_X + k;
+        for (int j = 0; j < WALL_FUSION_NX; ++j)
+            s->p[v][j] = s->p[j][v] = 0.0;
+        s->p[v][v] = var;
+        s->p[p][v] = s->p[v][p] = var * dt;
+        s->p[p][p] += var * dt * dt;
+    }
+}
+
+static int stepOnce(wallFusionState_t *s, const wallFusionInput_t *in, bool replaying)
 {
     float bodyAcc[3] = {0.0f, 0.0f, 0.0f};
     float bodyGyro[3] = {0.0f, 0.0f, 0.0f};
-    float accRight;
-    float accForward;
     float dsL = 0.0f;
     float dsR = 0.0f;
     float dthetaEnc;
     float dtheta;
     float yawGrav = 0.0f;
     float yawMid;
-    float wUp = 0.0f;
+    float omegaY = 0.0f;
     float c;
     float sn;
-    float fRight = 0.0f;
-    float fForward = 0.0f;
-    float fWallX;
-    float fWallY;
+    float fWallX = 0.0f;
+    float fWallZ = 0.0f;
     float ax = 0.0f;
-    float ay = 0.0f;
+    float az = 0.0f;
     float vxNew;
-    float vyNew;
+    float vzNew;
     float vMeasL;
     float vMeasR;
     float vForward;
@@ -630,6 +876,7 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
     bool frozen;
     bool usedAngle = false;
     bool firstLatch = false;
+    bool recovering = false;
     int ret;
 
     if ((s == NULL) || (in == NULL))
@@ -641,6 +888,8 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
 
     if (isfinite((double)in->dtS) && (in->dtS <= 0.0f))
     {
+        clearNhcWindow(s);
+        clearGapWindow(s);
         if (in->leftAngleValid && in->rightAngleValid)
         {
             s->lastLeftCounts = in->leftRotorCounts;
@@ -650,6 +899,14 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
         return WALL_FUSION_OK;
     }
 
+    const bool gap = in->imuGap || in->dtS > WALL_FUSION_DT_MAX_S;
+    if (gap)
+    {
+        /* 即使本次没有轮速，也不能在下一拍跳过冲击检查。 */
+        s->imuRecovering = true;
+        clearGapWindow(s);
+        latchGapTilt(s);
+    }
     imuOk = in->imuValid && finite3(in->accMps2) && finite3(in->gyroRads);
     if (imuOk)
     {
@@ -661,23 +918,23 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
         {
             return WALL_FUSION_EINVAL;
         }
-        lowpassInPlane(s, bodyAcc[0], bodyAcc[1], in->dtS, &accRight, &accForward);
-        if (wallFusionGravityFromAcc(accRight, accForward, &gravLock, &yawGrav) != WALL_FUSION_OK)
+        /* 重力锁与倾角只取本拍原始比力。缓存只供下一次断帧投影使用。 */
+        if (wallFusionGravityFromAcc(bodyAcc[0], bodyAcc[2], &gravLock, &yawGrav) != WALL_FUSION_OK)
         {
             return WALL_FUSION_EINVAL;
         }
-    }
-    else
-    {
-        s->haveAccLp = false;
+        if (gravLock)
+        {
+            s->gravityRight = bodyAcc[0];
+            s->gravityForward = bodyAcc[2];
+        }
     }
 
-    s->out.gravityLock = gravLock;
-    frozen = (!geometryOk(in->trackWidthM, in->wheelRadiusM)) ||
-             (!isfinite((double)in->dtS)) || (in->dtS > WALL_FUSION_DT_MAX_S);
+    s->out.gravityLock = !s->imuRecovering && gravLock;
+    frozen = !geometryOk(in->trackWidthM, in->wheelRadiusM) || !isfinite(in->dtS);
 
     /* 未对准时可验证静止，但没有轮速就不能推算运动。 */
-    if (!frozen && imuOk && !s->aligned && !in->leftAngleValid && !in->rightAngleValid &&
+    if (!gap && !frozen && imuOk && !s->aligned && !in->leftAngleValid && !in->rightAngleValid &&
         !in->leftRpmValid && !in->rightRpmValid)
     {
         s->haveAngle = false;
@@ -704,12 +961,6 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
             {
                 frozen = true;
             }
-            if ((!frozen) &&
-                ((fabsf(dsL) > (WALL_FUSION_ANGLE_JUMP_RAD * in->wheelRadiusM)) ||
-                 (fabsf(dsR) > (WALL_FUSION_ANGLE_JUMP_RAD * in->wheelRadiusM))))
-            {
-                frozen = true;
-            }
             if (!frozen)
             {
                 usedAngle = true;
@@ -723,46 +974,23 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
         s->lastRightCounts = in->rightRotorCounts;
         s->haveAngle = true;
     }
-    else if (!frozen)
+    if (!frozen && !usedAngle)
     {
-        s->haveAngle = false;
-        if (rpmPairOk(in))
+        /* 首次锁存没有计数差。普通拍沿用零位移，断帧则用 RPM 补算。 */
+        s->haveAngle = firstLatch;
+        usedAngle = rpmPairOk(in);
+        if (usedAngle && (!firstLatch || s->imuRecovering))
         {
             dsL = (in->leftOutputRpm * (float)WALL_FUSION_TWO_PI / 60.0f) *
                   in->wheelRadiusM * in->dtS;
             dsR = (in->rightOutputRpm * (float)WALL_FUSION_TWO_PI / 60.0f) *
                   in->wheelRadiusM * in->dtS;
-            if ((fabsf(dsL) > (WALL_FUSION_ANGLE_JUMP_RAD * in->wheelRadiusM)) ||
-                (fabsf(dsR) > (WALL_FUSION_ANGLE_JUMP_RAD * in->wheelRadiusM)))
-            {
-                frozen = true;
-            }
-            else
-            {
-                usedAngle = true;
-            }
-        }
-        else
-        {
-            frozen = true;
         }
     }
 
-    if (firstLatch)
-    {
-        dsL = 0.0f;
-        dsR = 0.0f;
-        if (rpmPairOk(in))
-        {
-            usedAngle = true;
-        }
-        else
-        {
-            frozen = true;
-        }
-    }
-
-    if (frozen || !usedAngle)
+    /* 2 rad 是正常单拍的限值，不能拿它截断整个缺口的累计轮程。 */
+    const float jump = WALL_FUSION_ANGLE_JUMP_RAD * in->wheelRadiusM;
+    if (frozen || !usedAngle || (!gap && (fabsf(dsL) > jump || fabsf(dsR) > jump)))
     {
         s->odoDtS = 0.0f;
         s->zvFill = 0;
@@ -771,19 +999,26 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
         return WALL_FUSION_OK;
     }
 
+    if (s->imuRecovering)
+    {
+        if (!gap && !isfinite(s->gapTiltRad)) latchGapTilt(s);
+        projectWheelGap(s, in->dtS, dsL, dsR, bodyAcc, imuOk);
+        return WALL_FUSION_OK;
+    }
+
     dthetaEnc = (dsL - dsR) / in->trackWidthM;
     vMeasL = dsL / in->dtS;
     vMeasR = dsR / in->dtS;
     if (imuOk)
     {
-        wUp = bodyGyro[2] - s->bgUp;
-        dtheta = -wUp * in->dtS;
+        omegaY = bodyGyro[1] - s->bgIn;
+        dtheta = omegaY * in->dtS;
         s->out.dthetaResidRads = wrapPi(dtheta - dthetaEnc);
     }
     else
     {
         dtheta = dthetaEnc;
-        wUp = (in->dtS > 0.0f) ? (-dtheta / in->dtS) : 0.0f;
+        omegaY = dtheta / in->dtS;
         s->out.dthetaResidRads = 0.0f;
     }
 
@@ -792,19 +1027,23 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
     sn = sinf(yawMid);
     if (imuOk)
     {
-        fRight = bodyAcc[0] - s->baRight;
-        fForward = bodyAcc[1] - s->baForward;
-        /* +x 是 θ=0 的车头方向（朝上）。静止比力沿 +x，重力加速度是 (−g, 0)。 */
-        ax = (fForward * c) - (fRight * sn) - WALL_FUSION_G_MPS2;
-        ay = (fForward * sn) + (fRight * c);
+        /* 重力沿 −Z，墙面法向 Y 不积分。 */
+        rotateXZ(c, sn, bodyAcc[0] - s->baRight, bodyAcc[2] - s->baForward, &fWallX, &fWallZ);
+        ax = fWallX;
+        az = fWallZ - WALL_FUSION_G_MPS2;
     }
     vxNew = s->nomVx + (ax * in->dtS);
-    vyNew = s->nomVy + (ay * in->dtS);
+    vzNew = s->nomVz + (az * in->dtS);
     s->stationary = detectStop(s, imuOk, bodyAcc, bodyGyro, in->dtS,
                                !firstLatch && dsL == 0.0f && dsR == 0.0f);
+    if (s->stationary)
+    {
+        /* 静止硬零速不是独立的恢复证据。 */
+        clearNhcWindow(s);
+    }
     if (!gravLock && !s->aligned && imuOk && norm3(bodyAcc) > WALL_FUSION_ACC_MIN_G * WALL_FUSION_G_MPS2 &&
         s->zvFill < WALL_FUSION_ZV_WS &&
-        hypotf(s->nomVx, s->nomVy) < WALL_FUSION_ZVU_MAX_MPS)
+        hypotf(s->nomVx, s->nomVz) < WALL_FUSION_ZVU_MAX_MPS)
     {
         freezeOutput(s);
         return WALL_FUSION_OK;
@@ -812,33 +1051,31 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
     /* 墙面重力模型不适用于倾斜台架，不能把重力残差学成零偏。 */
     if (s->stationary && !gravLock && !s->aligned)
     {
-        s->nomVx = s->nomVy = 0.0f;
-        s->sinceWheelS = s->sinceNhcS = 0.0f;
+        s->nomVx = s->nomVz = 0.0f;
+        resetObservationTimers(s);
         goto publish;
     }
     if (!s->stationary)
     {
         s->out.yawRad = wrapPi(s->out.yawRad + dtheta);
         s->out.xM += 0.5f * (s->nomVx + vxNew) * in->dtS;
-        s->out.yM += 0.5f * (s->nomVy + vyNew) * in->dtS;
+        s->out.zM += 0.5f * (s->nomVz + vzNew) * in->dtS;
     }
     s->nomVx = vxNew;
-    s->nomVy = vyNew;
+    s->nomVz = vzNew;
 
     memset(fMat, 0, sizeof(fMat));
     memset(qd, 0, sizeof(qd));
     if (imuOk)
     {
-        fWallX = (fForward * c) - (fRight * sn);
-        fWallY = (fForward * sn) + (fRight * c);
-        /* 航向轴存的是 −ω_车底，Δθ=−ω_航向轴 Δt。δθ 对这份零偏的导数为正。 */
-        fMat[IX_YAW][IX_BG] = s->stationary ? 0.0 : 1.0;
-        fMat[IX_VX][IX_YAW] = -(double)fWallY;
-        fMat[IX_VY][IX_YAW] = (double)fWallX;
-        fMat[IX_VX][IX_BAR] = (double)sn;
-        fMat[IX_VX][IX_BAF] = -(double)c;
-        fMat[IX_VY][IX_BAR] = -(double)c;
-        fMat[IX_VY][IX_BAF] = -(double)sn;
+        /* dθ/dt = ωY − bgIn；对 θ 求导时使用扣重力前的比力。 */
+        fMat[IX_YAW][IX_BG] = s->stationary ? 0.0 : -1.0;
+        fMat[IX_VX][IX_YAW] = (double)fWallZ;
+        fMat[IX_VZ][IX_YAW] = -(double)fWallX;
+        fMat[IX_VX][IX_BAR] = -(double)c;
+        fMat[IX_VX][IX_BAF] = -(double)sn;
+        fMat[IX_VZ][IX_BAR] = (double)sn;
+        fMat[IX_VZ][IX_BAF] = -(double)c;
         qd[IX_YAW] = (double)WALL_FUSION_GYRO_ARW * (double)WALL_FUSION_GYRO_ARW * (double)in->dtS;
     }
     else
@@ -849,10 +1086,10 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
     if (!s->stationary)
     {
         fMat[IX_X][IX_VX] = 1.0;
-        fMat[IX_Y][IX_VY] = 1.0;
+        fMat[IX_Z][IX_VZ] = 1.0;
     }
     qd[IX_VX] = (double)WALL_FUSION_ACC_NOISE_MPS2 * (double)WALL_FUSION_ACC_NOISE_MPS2 * (double)in->dtS;
-    qd[IX_VY] = qd[IX_VX];
+    qd[IX_VZ] = qd[IX_VX];
     qd[IX_BAR] = (double)WALL_FUSION_BA_RW * (double)WALL_FUSION_BA_RW * (double)in->dtS;
     qd[IX_BAF] = qd[IX_BAR];
     qd[IX_BG] = (double)WALL_FUSION_BG_RW * (double)WALL_FUSION_BG_RW * (double)in->dtS;
@@ -863,15 +1100,15 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
     if (s->stationary)
     {
         const double r = (double)WALL_FUSION_R_ZVU_MPS * WALL_FUSION_R_ZVU_MPS;
-        s->sinceWheelS = 0.0f;
-        s->sinceNhcS = 0.0f;
+        resetObservationTimers(s);
         memset(h, 0, sizeof(h));
         h[IX_VX] = 1.0;
-        kalmanScalar(s, h, -s->nomVx, r);
+        kalmanScalar(s, h, -s->nomVx, r, false);
         h[IX_VX] = 0.0;
-        h[IX_VY] = 1.0;
-        kalmanScalar(s, h, -s->nomVy, r);
-        s->nomVx = s->nomVy = 0.0f;
+        h[IX_VZ] = 1.0;
+        kalmanScalar(s, h, -s->nomVz, r, false);
+        /* 静止锁定独立于零偏校正，即使观测被拒也不让预测速度带动车体。 */
+        s->nomVx = s->nomVz = 0.0f;
         goto publish;
     }
 
@@ -881,8 +1118,10 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
         /* 等待首次 GLRT，避免低采样率下空转先写入速度。 */
         s->sinceWheelS = fminf(s->sinceWheelS, 1.0f / WALL_FUSION_WHEEL_HZ);
     }
-    else if (s->sinceWheelS + 1.0e-4f >= (1.0f / WALL_FUSION_WHEEL_HZ))
+    else if (consumePeriod(&s->sinceWheelS, WALL_FUSION_WHEEL_HZ))
     {
+        /* 回退锚点尚未标记暂停。左右轮及标度约束都不能借互协方差直接改写侧速。 */
+        const bool rollVelocityOnly = replaying || s->nhcSuspended;
         double rWheel = (double)WALL_FUSION_R_WHEEL_MPS * (double)WALL_FUSION_R_WHEEL_MPS;
         double hL[WALL_FUSION_NX];
         double hR[WALL_FUSION_NX];
@@ -893,83 +1132,190 @@ int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
 
         c = cosf(s->out.yawRad);
         sn = sinf(s->out.yawRad);
-        wallToBody(s->out.yawRad, s->nomVx, s->nomVy, &vForward, &vRight);
-        vGeomL = vForward - (wUp * 0.5f * in->trackWidthM);
+        wallToBody(s->out.yawRad, s->nomVx, s->nomVz, &vForward, &vRight);
+        vGeomL = vForward + (omegaY * 0.5f * in->trackWidthM);
         memset(hL, 0, sizeof(hL));
         hL[IX_VX] = (double)(1.0f + s->scaleLeft) * (double)c;
-        hL[IX_VY] = (double)(1.0f + s->scaleLeft) * (double)sn;
+        hL[IX_VZ] = -(double)(1.0f + s->scaleLeft) * (double)sn;
         hL[IX_SL] = (double)vGeomL;
         innovL = (double)vMeasL - ((double)(1.0f + s->scaleLeft) * (double)vGeomL);
 
-        vGeomR = vForward + (wUp * 0.5f * in->trackWidthM);
+        vGeomR = vForward - (omegaY * 0.5f * in->trackWidthM);
         memset(hR, 0, sizeof(hR));
         hR[IX_VX] = (double)(1.0f + s->scaleRight) * (double)c;
-        hR[IX_VY] = (double)(1.0f + s->scaleRight) * (double)sn;
+        hR[IX_VZ] = -(double)(1.0f + s->scaleRight) * (double)sn;
         hR[IX_SR] = (double)vGeomR;
         innovR = (double)vMeasR - ((double)(1.0f + s->scaleRight) * (double)vGeomR);
         /* 两个轮子的标准化残差都用这一拍更新前的 P，互不放大对方的 R。 */
         rL = robustWheelR(s, hL, innovL, rWheel);
         rR = robustWheelR(s, hR, innovR, rWheel);
-        kalmanScalar(s, hL, innovL, rL);
+        kalmanScalar(s, hL, innovL, rL, rollVelocityOnly);
 
-        wallToBody(s->out.yawRad, s->nomVx, s->nomVy, &vForward, &vRight);
+        wallToBody(s->out.yawRad, s->nomVx, s->nomVz, &vForward, &vRight);
         c = cosf(s->out.yawRad);
         sn = sinf(s->out.yawRad);
-        vGeomR = vForward + (wUp * 0.5f * in->trackWidthM);
+        vGeomR = vForward - (omegaY * 0.5f * in->trackWidthM);
         memset(h, 0, sizeof(h));
         h[IX_VX] = (double)(1.0f + s->scaleRight) * (double)c;
-        h[IX_VY] = (double)(1.0f + s->scaleRight) * (double)sn;
+        h[IX_VZ] = -(double)(1.0f + s->scaleRight) * (double)sn;
         h[IX_SR] = (double)vGeomR;
-        kalmanScalar(s, h, (double)vMeasR - ((double)(1.0f + s->scaleRight) * (double)vGeomR), rR);
+        kalmanScalar(s, h, (double)vMeasR - ((double)(1.0f + s->scaleRight) * (double)vGeomR), rR,
+                     rollVelocityOnly);
 
         /* 前向速度几乎只由轮速写成，标度会把路程吃掉。把标度拉回 0。 */
         memset(h, 0, sizeof(h));
         h[IX_SL] = 1.0;
         kalmanScalar(s, h, -(double)s->scaleLeft,
-                     (double)WALL_FUSION_R_SCALE * (double)WALL_FUSION_R_SCALE);
+                     (double)WALL_FUSION_R_SCALE * (double)WALL_FUSION_R_SCALE, rollVelocityOnly);
         memset(h, 0, sizeof(h));
         h[IX_SR] = 1.0;
         kalmanScalar(s, h, -(double)s->scaleRight,
-                     (double)WALL_FUSION_R_SCALE * (double)WALL_FUSION_R_SCALE);
-
-        s->sinceWheelS -= (1.0f / WALL_FUSION_WHEEL_HZ);
-        if (s->sinceWheelS < 0.0f)
-        {
-            s->sinceWheelS = 0.0f;
-        }
+                     (double)WALL_FUSION_R_SCALE * (double)WALL_FUSION_R_SCALE, rollVelocityOnly);
     }
 
+    const bool ready = !replaying && s->nhcSuspended && nhcRecoveryReady(s, in->dtS, imuOk);
     s->sinceNhcS += in->dtS;
-    if (s->sinceNhcS + 1.0e-4f >= (1.0f / WALL_FUSION_NHC_HZ))
+    if (consumePeriod(&s->sinceNhcS, WALL_FUSION_NHC_HZ))
     {
-        wallToBody(s->out.yawRad, s->nomVx, s->nomVy, &vForward, &vRight);
-        c = cosf(s->out.yawRad);
-        sn = sinf(s->out.yawRad);
-        memset(h, 0, sizeof(h));
-        h[IX_VX] = -(double)sn;
-        h[IX_VY] = (double)c;
-        kalmanScalar(s, h, -(double)vRight, (double)WALL_FUSION_R_NHC_MPS * (double)WALL_FUSION_R_NHC_MPS);
-        s->sinceNhcS -= (1.0f / WALL_FUSION_NHC_HZ);
-        if (s->sinceNhcS < 0.0f)
+        if (!replaying && !s->nhcSuspended)
         {
-            s->sinceNhcS = 0.0f;
+            updateNhc(s);
+        }
+        else if (ready)
+        {
+            recovering = true;
+        }
+        else if (!replaying)
+        {
+            ++s->nhcHeld;
         }
     }
 
-    if (gravLock)
+    /* NHC 暂停或回退重算时，倾角修正仍按自己的采样时间调度。 */
+    s->sinceGravityS += in->dtS;
+    if (consumePeriod(&s->sinceGravityS, WALL_FUSION_GRAVITY_HZ) && imuOk)
     {
-        memset(h, 0, sizeof(h));
-        h[IX_YAW] = 1.0;
-        kalmanScalar(s, h, (double)wrapPi(yawGrav - s->out.yawRad),
-                     (double)WALL_FUSION_R_YAW_RAD * (double)WALL_FUSION_R_YAW_RAD);
+        const bool tiltAccOk = norm3(bodyAcc) <= s->tiltAccMaxMps2;
+        if (!tiltAccOk)
+            ++s->tiltAccRejected;
+        else if (gravLock)
+        {
+            memset(h, 0, sizeof(h));
+            h[IX_YAW] = 1.0;
+            kalmanScalar(s, h, (double)wrapPi(yawGrav - s->out.yawRad),
+                         (double)WALL_FUSION_R_YAW_RAD * (double)WALL_FUSION_R_YAW_RAD, false);
+        }
     }
 
+    if (recovering)
+    {
+        /* 恢复首拍用硬重置替代零侧速观测，避免重力更新或重复融合改写初值。 */
+        recoverNhc(s);
+    }
 publish:
-    wallToBody(s->out.yawRad, s->nomVx, s->nomVy, &vForward, &vRight);
+    wallToBody(s->out.yawRad, s->nomVx, s->nomVz, &vForward, &vRight);
     s->out.vMps = vForward;
-    s->out.vRightMps = vRight;
-    s->out.omegaRads = s->stationary ? 0.0f : wUp;
+    s->out.vRightMps = recovering ? 0.0f : vRight;
+    s->out.omegaRads = s->stationary ? 0.0f : omegaY;
     s->out.valid = true;
+    return WALL_FUSION_OK;
+}
+
+int wallFusionStep(wallFusionState_t *s, const wallFusionInput_t *in)
+{
+    return stepOnce(s, in, false);
+}
+
+static void clearBuffer(wallFusionBuffer_t *b)
+{
+    b->head = b->count = 0;
+    b->spanS = 0.0;
+}
+
+static bool sameNhcParams(const wallFusionNhc_t *a, const wallFusionNhc_t *b)
+{
+    return a->rejectU == b->rejectU && a->recoveryU == b->recoveryU && a->recoveryS == b->recoveryS &&
+           a->varMin == b->varMin && a->stdMps == b->stdMps && a->rollbackS == b->rollbackS;
+}
+
+int wallFusionStepBuffered(wallFusionState_t *s, const wallFusionInput_t *in, wallFusionBuffer_t *b)
+{
+    if (!s || !in || !isfinite(s->nhc.rollbackS) || s->nhc.rollbackS < 0.0)
+        return WALL_FUSION_EINVAL;
+    const double window = s->nhc.rollbackS;
+    if (window == 0.0)
+    {
+        if (b) clearBuffer(b);
+        return wallFusionStep(s, in);
+    }
+    if (!b || !b->samples || !b->capacity)
+        return WALL_FUSION_EINVAL;
+
+    /* 不跨越复位、重新对准、输入中断或上一次侧滑的恢复拍。 */
+    if (in->imuGap || s->imuRecovering || s->nhcSuspended || !in->imuValid ||
+        !finite3(in->accMps2) || !finite3(in->gyroRads) ||
+        !isfinite(in->dtS) || in->dtS <= 0.0f || in->dtS > WALL_FUSION_DT_MAX_S)
+    {
+        clearBuffer(b);
+        return wallFusionStep(s, in);
+    }
+    if (b->count && (!sameNhcParams(&s->nhc, &b->anchor.nhc) ||
+                     s->tiltAccMaxMps2 != b->anchor.tiltAccMaxMps2 ||
+                     s->out.originId != b->anchor.out.originId || s->aligned != b->anchor.aligned ||
+                     s->out.seq != b->anchor.out.seq + (uint32_t)b->count))
+        clearBuffer(b);
+
+    /* 只存一份完整 P。过期的输入按原规则推进锚点，锚点始终落在
+     * T-window 或其前一采样时刻。容差仅用于抵消 float 步长的舍入误差。 */
+    while (b->count && b->spanS + in->dtS - b->samples[b->head].dtS >= window * (1.0 - 1e-7))
+    {
+        const wallFusionInput_t *oldest = &b->samples[b->head];
+        int rc = wallFusionStep(&b->anchor, oldest);
+        if (rc != WALL_FUSION_OK)
+            return rc;
+        b->spanS -= oldest->dtS;
+        b->head = (b->head + 1) % b->capacity;
+        --b->count;
+    }
+    if (b->count == b->capacity)
+        return WALL_FUSION_UNAVAILABLE;
+    if (!b->count)
+    {
+        b->anchor = *s;
+        b->spanS = 0.0;
+    }
+    b->samples[(b->head + b->count) % b->capacity] = *in;
+    ++b->count;
+    b->spanS += in->dtS;
+
+    int rc = wallFusionStep(s, in);
+    if (rc != WALL_FUSION_OK || !s->out.valid || s->stationary)
+    {
+        clearBuffer(b);
+        return rc;
+    }
+    if (!s->nhcSuspended)
+        return WALL_FUSION_OK;
+
+    /* 只在启用→暂停的触发拍回退。包含当前输入，按原时序重跑轮速、
+     * IMU 和重力更新；不重复做侧滑判决，也不提前积累恢复时间。 */
+    const uint32_t undone = s->nhcAccepted - b->anchor.nhcAccepted;
+    for (size_t i = 0; i < b->count; ++i)
+    {
+        rc = stepOnce(&b->anchor, &b->samples[(b->head + i) % b->capacity], true);
+        if (rc != WALL_FUSION_OK)
+        {
+            clearBuffer(b);
+            return rc;
+        }
+    }
+    *s = b->anchor;
+    s->nhcSuspended = true;
+    clearNhcWindow(s);
+    ++s->nhcRejected;
+    ++s->nhcRollbacks;
+    s->nhcUndone += undone;
+    clearBuffer(b);
     return WALL_FUSION_OK;
 }
 
@@ -1025,19 +1371,24 @@ int wallFusionResetOrigin(wallFusionState_t *s, const wallFusionInput_t *in,
         return WALL_FUSION_UNAVAILABLE;
     }
 
+    clearNhcWindow(s);
+    clearGapWindow(s);
     s->out.xM = 0.0f;
     s->out.yM = 0.0f;
+    s->out.zM = 0.0f;
     s->nomVx = 0.0f;
-    s->nomVy = 0.0f;
+    s->nomVz = 0.0f;
+    s->out.vMps = 0.0f;
+    s->out.vRightMps = 0.0f;
     memset(s->p[IX_X], 0, sizeof(s->p[IX_X]));
-    memset(s->p[IX_Y], 0, sizeof(s->p[IX_Y]));
+    memset(s->p[IX_Z], 0, sizeof(s->p[IX_Z]));
     for (int i = 0; i < WALL_FUSION_NX; i++)
     {
         s->p[i][IX_X] = 0.0;
-        s->p[i][IX_Y] = 0.0;
+        s->p[i][IX_Z] = 0.0;
     }
     s->p[IX_X][IX_X] = (double)WALL_FUSION_P0_P_M * (double)WALL_FUSION_P0_P_M;
-    s->p[IX_Y][IX_Y] = (double)WALL_FUSION_P0_P_M * (double)WALL_FUSION_P0_P_M;
+    s->p[IX_Z][IX_Z] = (double)WALL_FUSION_P0_P_M * (double)WALL_FUSION_P0_P_M;
     s->out.originSet = true;
     if (s->out.originId == 0u)
     {
