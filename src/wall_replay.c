@@ -563,12 +563,16 @@ static wallReplay_t *openReplay(const char *trajectoryDir, const float lever[3],
     {
         r->state.nhc = cfg->nhc;
         /* 兼容只指定旧字段的调用方。 */
+        if (cfg->wheelIgg3K0 != 0) r->state.wheelIgg3K0 = cfg->wheelIgg3K0;
+        if (cfg->wheelIgg3K1 != 0) r->state.wheelIgg3K1 = cfg->wheelIgg3K1;
         if (cfg->tiltAccMaxMps2 > 0) r->state.tiltAccMaxMps2 = cfg->tiltAccMaxMps2;
         if (cfg->gapParams.stableS > 0) r->state.gapParams.stableS = cfg->gapParams.stableS;
         if (cfg->gapParams.accToleranceMps2 > 0)
             r->state.gapParams.accToleranceMps2 = cfg->gapParams.accToleranceMps2;
     }
-    if (!isfinite(r->state.nhc.rollbackS) || r->state.nhc.rollbackS < 0)
+    if (!isfinite(r->state.nhc.rollbackS) || r->state.nhc.rollbackS < 0 ||
+        !(r->state.wheelIgg3K0 > 0 && r->state.wheelIgg3K0 < r->state.wheelIgg3K1 &&
+          isfinite(r->state.wheelIgg3K1)))
     {
         wallReplayClose(r);
         return NULL;
@@ -592,7 +596,10 @@ static wallReplay_t *openReplay(const char *trajectoryDir, const float lever[3],
         }
     }
     if (r->n_wheel)
+    {
         printf("蓝线：逐帧互补滤波（时间常数 %g s），双轮均速投影积分\n", REPLAY_TILT_TAU_S);
+        printf("轮速 IGG3：降权起点 %g，近似剔除门限 %g\n", r->state.wheelIgg3K0, r->state.wheelIgg3K1);
+    }
     printf("融合倾角修正：%g Hz，原始三轴加速度模长上限 %g m/s²\n",
            WALL_FUSION_GRAVITY_HZ, r->state.tiltAccMaxMps2);
     printf("侧向 NHC：剔除 u > %g，恢复 u < %g 持续 %g s，观测标准差 %g m/s，方差下限 %g (m/s)²\n",
@@ -757,6 +764,7 @@ static void printSummary(const wallReplay_t *r)
     /* 每次超限进入暂停，必然对应一次恢复或回放结束时尚未恢复的这一次。 */
     const unsigned slipRejects = state->nhcRecovered + (unsigned)state->nhcSuspended;
     printf("倾角修正：三轴加速度模长超限跳过 %u 次\n", (unsigned)state->tiltAccRejected);
+    printf("轮速 IGG3：有效降权 %u 拍（左右轮同拍只计一次）\n", (unsigned)state->wheelIgg3Downweighted);
     printf("侧向 NHC：正常 %u 次，超限剔除 %u 次，其他拒绝 %u 次\n",
            (unsigned)state->nhcAccepted, slipRejects, (unsigned)state->nhcRejected - slipRejects);
     printf("侧向 NHC：暂停 %u 拍，恢复 %u 次，结束时%s\n",

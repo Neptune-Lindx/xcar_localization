@@ -25,11 +25,13 @@ typedef struct
     wallFusionNhc_t nhc;
     wallFusionGapParams_t gapParams;
     float tiltAccMaxMps2;
+    double wheelIgg3K0, wheelIgg3K1;
 } wallFusionConfig_t;
 
 /**
- * @brief 杆臂、轨迹路径必填。倾角、NHC 和断帧恢复参数可逐项省略，填写时须为有限正数，
- *        仅 nhc_rollback_s 可为 0（关闭回退）。拒绝重复或未知键。
+ * @brief 杆臂、轨迹路径必填。轮速 IGG3、倾角、NHC 和断帧恢复参数可逐项省略。
+ *        轮速门限须满足 0 < k0 < k1。其余可选参数须为有限正数，仅 nhc_rollback_s
+ *        可为 0（关闭回退）。拒绝重复或未知键。
  */
 int wallFusionConfigLoad(const char *path, wallFusionConfig_t *cfg);
 

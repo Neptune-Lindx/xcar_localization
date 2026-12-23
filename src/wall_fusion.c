@@ -136,6 +136,8 @@ int wallFusionInit(wallFusionState_t *s)
     }
     memset(s, 0, sizeof(*s));
     s->nhc = wallFusionNhcDefaults();
+    s->wheelIgg3K0 = WALL_FUSION_IGG3_K0;
+    s->wheelIgg3K1 = WALL_FUSION_IGG3_K1;
     s->tiltAccMaxMps2 = WALL_FUSION_TILT_ACC_MAX_MPS2;
     s->gapParams.stableS = WALL_FUSION_IMU_RECOVERY_S;
     s->gapParams.accToleranceMps2 = WALL_FUSION_IMU_RECOVERY_ACC_MPS2;
@@ -397,8 +399,24 @@ static bool biasCorrectionOk(float prior, double delta, double gain, double sigm
     return isfinite(candidate) && fabsf(candidate) <= maxBias;
 }
 
+/* 侧滑时只限制轮速及标度观测的修正量，保留惯导已经推算出的侧移和侧速。 */
+static void limitSlipWheelGain(double k[WALL_FUSION_NX], float yawRad)
+{
+    /* 速度和位置在墙面 XZ 系，分别投影到当前车轮滚向 +Xb。 */
+    const double ex = cos(yawRad);
+    const double ez = -sin(yawRad);
+    const double kv = ex * k[IX_VX] + ez * k[IX_VZ];
+    const double kp = ex * k[IX_X] + ez * k[IX_Z];
+    k[IX_VX] = ex * kv;
+    k[IX_VZ] = ez * kv;
+    k[IX_X] = ex * kp;
+    k[IX_Z] = ez * kp;
+    k[IX_YAW] = 0.0;  /* 不让轮速转动车体投影轴。 */
+    k[IX_BAF] = 0.0;  /* 加计零偏已在载体系，Zb 就是侧向轴。 */
+}
+
 static bool kalmanScalar(wallFusionState_t *s, const double h[WALL_FUSION_NX], double innov, double r,
-                         bool rollVelocityOnly)
+                         bool slipWheelUpdate)
 {
     double ph[WALL_FUSION_NX];
     double k[WALL_FUSION_NX];
@@ -434,15 +452,9 @@ static bool kalmanScalar(wallFusionState_t *s, const double h[WALL_FUSION_NX], d
         /* 静止时锁定位姿，Joseph 更新使用相同的受限增益。 */
         k[i] = (s->stationary && (i == IX_X || i == IX_Z || i == IX_YAW)) ? 0.0 : ph[i] / sVar;
     }
-    if (rollVelocityOnly)
-    {
-        /* 侧滑时只保留速度增益沿滚向 e 的投影。状态注入和 Joseph 更新必须共用这个 K。 */
-        const double ex = cos(s->out.yawRad);
-        const double ez = -sin(s->out.yawRad);
-        const double kRoll = ex * k[IX_VX] + ez * k[IX_VZ];
-        k[IX_VX] = ex * kRoll;
-        k[IX_VZ] = ez * kRoll;
-    }
+    /* 先限制 K，使零偏保护、状态注入和 Joseph 协方差更新使用同一增益。 */
+    if (slipWheelUpdate)
+        limitSlipWheelGain(k, s->out.yawRad);
     for (i = 0; i < WALL_FUSION_NX; i++)
     {
         dx[i] = k[i] * innov;
@@ -519,31 +531,23 @@ static double hph(const wallFusionState_t *s, const double h[WALL_FUSION_NX])
     return quad;
 }
 
-/// 轮速 IGG3 观测方差放大系数。调用方先处理大残差。
-static double igg3Lambda(double vt, double k0, double k1)
+/* 两轮共用更新前的 P，按各自的标准化新息计算方差。大残差近似剔除不算软降权。 */
+static double robustWheelR(const wallFusionState_t *s, const double h[WALL_FUSION_NX],
+                           double innov, double r, bool *downweighted)
 {
-    if (vt <= k0)
-    {
-        return 1.0;
-    }
-    const double slope = (k1 - k0) / (k1 - vt);
-    return (vt / k0) * slope * slope;
-}
-
-static double robustWheelR(const wallFusionState_t *s, const double h[WALL_FUSION_NX], double innov, double r)
-{
-    double qii = hph(s, h) + r;
-    double vt;
-
-    if (qii > 1.0e-12)
-    {
-        vt = fabs(innov) / sqrt(qii);
-        /* 保持原轮速 IGG3 的大残差处理。 */
-        r *= (WALL_FUSION_IGG3_K1 - vt < 1.0e-6)
-                 ? 1.0e6
-                 : igg3Lambda(vt, WALL_FUSION_IGG3_K0, WALL_FUSION_IGG3_K1);
-    }
-    return r;
+    const double qii = hph(s, h) + r;
+    *downweighted = false;
+    if (!(qii > 1.0e-12))
+        return r;
+    const double u = fabs(innov) / sqrt(qii);
+    const double k0 = s->wheelIgg3K0, k1 = s->wheelIgg3K1;
+    if (u <= k0)
+        return r;
+    if (k1 - u < 1.0e-6)
+        return r * 1.0e6;
+    const double slope = (k1 - k0) / (k1 - u);
+    *downweighted = true;
+    return r * ((u / k0) * slope * slope);
 }
 
 static double norm3(const float v[3])
@@ -1120,8 +1124,8 @@ static int stepOnce(wallFusionState_t *s, const wallFusionInput_t *in, bool repl
     }
     else if (consumePeriod(&s->sinceWheelS, WALL_FUSION_WHEEL_HZ))
     {
-        /* 回退锚点尚未标记暂停。左右轮及标度约束都不能借互协方差直接改写侧速。 */
-        const bool rollVelocityOnly = replaying || s->nhcSuspended;
+        /* 回退锚点尚未标记暂停；重算时也要限制左右轮和两条标度约束。 */
+        const bool slipWheelUpdate = replaying || s->nhcSuspended;
         double rWheel = (double)WALL_FUSION_R_WHEEL_MPS * (double)WALL_FUSION_R_WHEEL_MPS;
         double hL[WALL_FUSION_NX];
         double hR[WALL_FUSION_NX];
@@ -1147,9 +1151,10 @@ static int stepOnce(wallFusionState_t *s, const wallFusionInput_t *in, bool repl
         hR[IX_SR] = (double)vGeomR;
         innovR = (double)vMeasR - ((double)(1.0f + s->scaleRight) * (double)vGeomR);
         /* 两个轮子的标准化残差都用这一拍更新前的 P，互不放大对方的 R。 */
-        rL = robustWheelR(s, hL, innovL, rWheel);
-        rR = robustWheelR(s, hR, innovR, rWheel);
-        kalmanScalar(s, hL, innovL, rL, rollVelocityOnly);
+        bool downL, downR;
+        rL = robustWheelR(s, hL, innovL, rWheel, &downL);
+        rR = robustWheelR(s, hR, innovR, rWheel, &downR);
+        const bool usedL = kalmanScalar(s, hL, innovL, rL, slipWheelUpdate);
 
         wallToBody(s->out.yawRad, s->nomVx, s->nomVz, &vForward, &vRight);
         c = cosf(s->out.yawRad);
@@ -1159,18 +1164,20 @@ static int stepOnce(wallFusionState_t *s, const wallFusionInput_t *in, bool repl
         h[IX_VX] = (double)(1.0f + s->scaleRight) * (double)c;
         h[IX_VZ] = -(double)(1.0f + s->scaleRight) * (double)sn;
         h[IX_SR] = (double)vGeomR;
-        kalmanScalar(s, h, (double)vMeasR - ((double)(1.0f + s->scaleRight) * (double)vGeomR), rR,
-                     rollVelocityOnly);
+        const bool usedR = kalmanScalar(s, h, (double)vMeasR - ((double)(1.0f + s->scaleRight) * (double)vGeomR),
+                                        rR, slipWheelUpdate);
+        if ((downL && usedL) || (downR && usedR))
+            ++s->wheelIgg3Downweighted;
 
         /* 前向速度几乎只由轮速写成，标度会把路程吃掉。把标度拉回 0。 */
         memset(h, 0, sizeof(h));
         h[IX_SL] = 1.0;
         kalmanScalar(s, h, -(double)s->scaleLeft,
-                     (double)WALL_FUSION_R_SCALE * (double)WALL_FUSION_R_SCALE, rollVelocityOnly);
+                     (double)WALL_FUSION_R_SCALE * (double)WALL_FUSION_R_SCALE, slipWheelUpdate);
         memset(h, 0, sizeof(h));
         h[IX_SR] = 1.0;
         kalmanScalar(s, h, -(double)s->scaleRight,
-                     (double)WALL_FUSION_R_SCALE * (double)WALL_FUSION_R_SCALE, rollVelocityOnly);
+                     (double)WALL_FUSION_R_SCALE * (double)WALL_FUSION_R_SCALE, slipWheelUpdate);
     }
 
     const bool ready = !replaying && s->nhcSuspended && nhcRecoveryReady(s, in->dtS, imuOk);
@@ -1260,6 +1267,7 @@ int wallFusionStepBuffered(wallFusionState_t *s, const wallFusionInput_t *in, wa
         return wallFusionStep(s, in);
     }
     if (b->count && (!sameNhcParams(&s->nhc, &b->anchor.nhc) ||
+                     s->wheelIgg3K0 != b->anchor.wheelIgg3K0 || s->wheelIgg3K1 != b->anchor.wheelIgg3K1 ||
                      s->tiltAccMaxMps2 != b->anchor.tiltAccMaxMps2 ||
                      s->out.originId != b->anchor.out.originId || s->aligned != b->anchor.aligned ||
                      s->out.seq != b->anchor.out.seq + (uint32_t)b->count))
@@ -1297,7 +1305,7 @@ int wallFusionStepBuffered(wallFusionState_t *s, const wallFusionInput_t *in, wa
     if (!s->nhcSuspended)
         return WALL_FUSION_OK;
 
-    /* 只在启用→暂停的触发拍回退。包含当前输入，按原时序重跑轮速、
+    /* 从锚点完整状态（含加计零偏和 P）开始，包含触发拍，按原时序重跑轮速、
      * IMU 和重力更新；不重复做侧滑判决，也不提前积累恢复时间。 */
     const uint32_t undone = s->nhcAccepted - b->anchor.nhcAccepted;
     for (size_t i = 0; i < b->count; ++i)

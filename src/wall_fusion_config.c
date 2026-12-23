@@ -69,6 +69,19 @@ static int storeLever(float dst[3], int seen[3], int axis, const char *text)
     return WALL_FUSION_OK;
 }
 
+static int storeDouble(double *dst, const char *text, bool allowZero)
+{
+    char *end;
+    errno = 0;
+    const double value = strtod(text, &end);
+    if (end == text || *end != '\0' || errno == ERANGE || !isfinite(value))
+        return WALL_FUSION_EINVAL;
+    if (allowZero ? (*dst >= 0 || value < 0) : (*dst != 0 || value <= 0))
+        return WALL_FUSION_EINVAL;
+    *dst = value;
+    return WALL_FUSION_OK;
+}
+
 static int storeNhc(wallFusionNhc_t *nhc, const char *key, const char *text)
 {
     /* 只有回退时长允许显式填 0，未填写时用 -1 占位。 */
@@ -93,16 +106,10 @@ static int storeNhc(wallFusionNhc_t *nhc, const char *key, const char *text)
     else
         return WALL_FUSION_EINVAL;
 
-    char *end;
-    errno = 0;
-    double value = strtod(text, &end);
-    if (end == text || *end != '\0' || errno == ERANGE || !isfinite(value))
+    if (storeDouble(dst, text, dst == &nhc->rollbackS) != WALL_FUSION_OK)
         return WALL_FUSION_EINVAL;
-    if (dst == &nhc->rollbackS ? (*dst >= 0 || value < 0) : (*dst != 0 || value <= 0))
+    if ((dst == &nhc->rejectU || dst == &nhc->recoveryU) && *dst > sqrt(DBL_MAX))
         return WALL_FUSION_EINVAL;
-    if ((dst == &nhc->rejectU || dst == &nhc->recoveryU) && value > sqrt(DBL_MAX))
-        return WALL_FUSION_EINVAL;
-    *dst = value;
     return WALL_FUSION_OK;
 }
 
@@ -252,6 +259,15 @@ int wallFusionConfigLoad(const char *path, wallFusionConfig_t *cfg)
                 return WALL_FUSION_EINVAL;
             }
         }
+        else if (strcmp(key, "wheel_igg3_k0") == 0 || strcmp(key, "wheel_igg3_k1") == 0)
+        {
+            double *dst = strcmp(key, "wheel_igg3_k0") == 0 ? &cfg->wheelIgg3K0 : &cfg->wheelIgg3K1;
+            if (storeDouble(dst, value, false) != WALL_FUSION_OK)
+            {
+                fclose(fp);
+                return WALL_FUSION_EINVAL;
+            }
+        }
         else if (strncmp(key, "nhc_", 4) == 0)
         {
             if (storeNhc(&cfg->nhc, key, value) != WALL_FUSION_OK)
@@ -288,6 +304,9 @@ int wallFusionConfigLoad(const char *path, wallFusionConfig_t *cfg)
     if (cfg->nhc.rollbackS < 0) cfg->nhc.rollbackS = defaults.rollbackS;
     if (!cfg->nhc.varMin) cfg->nhc.varMin = defaults.varMin;
     if (!cfg->nhc.stdMps) cfg->nhc.stdMps = defaults.stdMps;
+    if (!cfg->wheelIgg3K0) cfg->wheelIgg3K0 = WALL_FUSION_IGG3_K0;
+    if (!cfg->wheelIgg3K1) cfg->wheelIgg3K1 = WALL_FUSION_IGG3_K1;
+    if (cfg->wheelIgg3K0 >= cfg->wheelIgg3K1) return WALL_FUSION_EINVAL;
     if (!cfg->tiltAccMaxMps2) cfg->tiltAccMaxMps2 = WALL_FUSION_TILT_ACC_MAX_MPS2;
     if (!cfg->gapParams.stableS) cfg->gapParams.stableS = WALL_FUSION_IMU_RECOVERY_S;
     if (!cfg->gapParams.accToleranceMps2) cfg->gapParams.accToleranceMps2 = WALL_FUSION_IMU_RECOVERY_ACC_MPS2;

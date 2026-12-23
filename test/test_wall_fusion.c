@@ -416,6 +416,80 @@ static void testNhcRollback(void)
     }
 }
 
+/* 即使滑前连续两次平稳更新，回退也应从锚点的完整状态重算，
+ * 与从同一时刻直接暂停 NHC 的独立参考逐项一致。 */
+static void testNhcRollbackAnchorBias(void)
+{
+    const struct { double window; unsigned first; bool interrupt, tilt; } cases[] = {
+        {0.40, 0, false, false}, {0.40, 0, false, true},
+        {0.20, 10, false, false}, /* 第二次 NHC 恰好在锚点 */
+        {0.18, 11, false, false}, /* 第二次 NHC 已移出窗口 */
+        {0.40, 5, true, false}    /* 首个周期结束后中断历史 */
+    };
+    for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k)
+    {
+        wallFusionInput_t in, samples[20];
+        wallFusionBuffer_t b = {.samples = samples, .capacity = 20};
+        wallFusionState_t s;
+        wallFusionInit(&s);
+        s.nhc.rollbackS = cases[k].window;
+        s.nhc.rejectU = 0.1;
+        s.nhc.varMin = 1.0;
+        s.nhc.stdMps = 0.01f;
+        s.nhc.recoveryS = 10.0;
+        if (!cases[k].tilt) s.tiltAccMaxMps2 = 1.0f;
+        fillBase(&in);
+        in.imuValid = true;
+        in.leftAngleValid = in.rightAngleValid = false;
+        in.leftOutputRpm = in.rightOutputRpm = 0.2f * 60.0f / (2.0f * (float)M_PI * in.wheelRadiusM);
+        const float lever[3] = {0};
+        accForYaw(0, in.accMps2);
+        wallFusionAlign(&s, in.accMps2, lever);
+        s.nomVx = 0.2f;
+        s.baRight = 0.01f;
+        s.baForward = -0.04f;
+        s.out.seq = UINT32_MAX - 11u; /* 窗口内跨过序号回绕点 */
+        wallFusionState_t ref = s;
+        float bx = 0, bz = 0;
+        for (unsigned i = 0; i < 20; ++i)
+        {
+            if (cases[k].interrupt && i == 5)
+            {
+                in.dtS = 0;
+                wallFusionStepBuffered(&s, &in, &b);
+                wallFusionStep(&ref, &in);
+                in.dtS = 0.02f;
+            }
+            in.accMps2[0] = cases[k].tilt && i == 14 ? 0.27f : 0.02f;
+            in.accMps2[2] = WALL_FUSION_G_MPS2 - 0.035f;
+            if (i == 14) in.accMps2[2] -= 1.0f;
+            if (i == 19) in.accMps2[2] -= 7.0f;
+            if (i >= cases[k].first) ref.nhcSuspended = true;
+            wallFusionStep(&ref, &in);
+            expectTrue("anchor bias buffered step", wallFusionStepBuffered(&s, &in, &b) == WALL_FUSION_OK);
+            if (i == 9)
+            {
+                bx = s.baRight;
+                bz = s.baForward;
+                expectTrue("two stable NHC updates change both biases", s.nhcAccepted == 2 &&
+                           fabsf(bx - 0.01f) > 1e-4f && fabsf(bz + 0.04f) > 1e-3f);
+            }
+            if (i == 14)
+                expectTrue("third NHC changes lateral bias before rollback", s.nhcAccepted == 3 && fabsf(s.baForward - bz) > 0.01f);
+        }
+        expectTrue("bias rollback triggered", s.nhcRollbacks == 1 && s.nhcSuspended && b.count == 0);
+        expectTrue("replay starts with anchor biases and covariance", sameEstimate(&s, &ref) && pSymmetric(&s));
+        if (!cases[k].first && !cases[k].tilt)
+        {
+            /* 本例航向为零，轮速不改侧向零偏。按锚点的 −0.04 m/s² 独立核算侧移。 */
+            const double az = -0.035 - (-0.04);
+            expectTrue("anchor bias drives replay from first sample", s.baForward == -0.04f &&
+                       fabs(s.nomVz - (0.4 * az - 0.16)) < 1e-6 &&
+                       fabs(s.out.zM - (0.08 * az - 0.02 * 0.11 - 0.14 * 0.01)) < 1e-6);
+        }
+    }
+}
+
 static void testNhcRollbackBoundaries(void)
 {
     wallFusionInput_t in, samples[4];
@@ -480,6 +554,12 @@ static void testNhcRollbackBoundaries(void)
     s.tiltAccMaxMps2 = 11.0f;
     expectTrue("changing tilt limit starts new history", wallFusionStepBuffered(&s, &in, &tiny) == WALL_FUSION_OK &&
                tiny.count == 1 && tiny.anchor.tiltAccMaxMps2 == s.tiltAccMaxMps2);
+    s.wheelIgg3K0 = 2.0;
+    expectTrue("changing wheel K0 starts new history", wallFusionStepBuffered(&s, &in, &tiny) == WALL_FUSION_OK &&
+               tiny.count == 1 && tiny.anchor.wheelIgg3K0 == s.wheelIgg3K0);
+    s.wheelIgg3K1 = 8.0;
+    expectTrue("changing wheel K1 starts new history", wallFusionStepBuffered(&s, &in, &tiny) == WALL_FUSION_OK &&
+               tiny.count == 1 && tiny.anchor.wheelIgg3K1 == s.wheelIgg3K1);
     s.nhc.rollbackS = 0;
     expectTrue("disabled rollback needs no storage", wallFusionStepBuffered(&s, &in, NULL) == WALL_FUSION_OK);
 }
@@ -638,22 +718,26 @@ static void testNhcRecoveryInterruptions(void)
     }
 }
 
-/* 将协方差的速度行列转到滚动、侧向基，检验与其余状态的交叉项。 */
+/* 将协方差的速度、位置行列转到滚动、侧向基，检验与其余状态的交叉项。 */
 static void bodyCovariance(const wallFusionState_t *s, double p[][WALL_FUSION_NX])
 {
     const double c = cos(s->out.yawRad);
     const double sn = sin(s->out.yawRad);
     memcpy(p, s->p, sizeof(s->p));
-    for (int i = 0; i < WALL_FUSION_NX; ++i)
+    for (int k = 1; k <= 3; k += 2)
     {
-        p[1][i] = c * s->p[1][i] - sn * s->p[2][i];
-        p[2][i] = -sn * s->p[1][i] - c * s->p[2][i];
-    }
-    for (int i = 0; i < WALL_FUSION_NX; ++i)
-    {
-        const double vx = p[i][1], vz = p[i][2];
-        p[i][1] = c * vx - sn * vz;
-        p[i][2] = -sn * vx - c * vz;
+        for (int i = 0; i < WALL_FUSION_NX; ++i)
+        {
+            const double x = p[k][i], z = p[k + 1][i];
+            p[k][i] = c * x - sn * z;
+            p[k + 1][i] = -sn * x - c * z;
+        }
+        for (int i = 0; i < WALL_FUSION_NX; ++i)
+        {
+            const double x = p[i][k], z = p[i][k + 1];
+            p[i][k] = c * x - sn * z;
+            p[i][k + 1] = -sn * x - c * z;
+        }
     }
 }
 
@@ -670,33 +754,68 @@ static void testWheelGainDuringSlip(void)
         wallFusionInit(&pred);
         pred.out.yawRad = sign * 0.6f;
         wallFusionRotateXZ(pred.out.yawRad, sign * 0.15f, 0.08f, &pred.nomVx, &pred.nomVz);
+        pred.out.xM = 0.7f;
+        pred.out.zM = -1.1f;
+        pred.baForward = -0.04f;
         pred.p[1][1] = 0.006;
         pred.p[2][2] = 0.030;
+        pred.p[1][0] = pred.p[0][1] = 0.002;
+        pred.p[1][3] = pred.p[3][1] = 0.004;
+        pred.p[1][5] = pred.p[5][1] = 0.001;
+        pred.p[1][6] = pred.p[6][1] = 0.001;
         pred.p[2][8] = pred.p[8][2] = 0.001;
         pred.p[2][9] = pred.p[9][2] = -0.001;
+        pred.p[6][8] = pred.p[8][6] = 0.0002;
         pred.scaleLeft = 0.02f;
         pred.scaleRight = -0.01f;
         wallFusionState_t normal = pred;
         normal.sinceWheelS = 1.0f / WALL_FUSION_WHEEL_HZ - in.dtS;
         wallFusionState_t slip = normal;
         slip.nhcSuspended = true;
+        /* 去掉航向互相关，得到不会因左轮更新而转轴的常规滚向对照。 */
+        wallFusionState_t fixed = normal;
+        fixed.p[1][0] = fixed.p[0][1] = 0;
+        /* 若先用未受限的增益检查零偏，Zb 的越界候选会误拒整条轮速观测。 */
+        wallFusionState_t limit = slip;
+        limit.baForward = sign * WALL_FUSION_BA_MAX_MPS2;
         wallFusionStep(&pred, &in);
         wallFusionStep(&normal, &in);
+        wallFusionStep(&fixed, &in);
         wallFusionStep(&slip, &in);
+        wallFusionStep(&limit, &in);
 
+        const double c = cos(pred.out.yawRad), sn = sin(pred.out.yawRad);
+        const double dx = slip.out.xM - pred.out.xM, dz = slip.out.zM - pred.out.zM;
         expectTrue("ordinary wheel gain couples speeds", fabsf(normal.out.vRightMps - pred.out.vRightMps) > 0.01f);
+        expectTrue("ordinary wheel gain couples yaw, side position and bias",
+                   fabsf(normal.out.yawRad - pred.out.yawRad) > 1e-3f &&
+                   fabs(sn * (normal.out.xM - pred.out.xM) + c * (normal.out.zM - pred.out.zM)) > 1e-3 &&
+                   sign * (normal.baForward - pred.baForward) > 1e-4f);
+        expectTrue("slip wheels preserve yaw and lateral bias", slip.out.yawRad == pred.out.yawRad &&
+                   slip.baForward == pred.baForward && slip.biasRejected == 0);
+        expectTrue("protected bias cannot veto rolling correction", !limit.biasRejected &&
+                   limit.baForward == sign * WALL_FUSION_BA_MAX_MPS2 && limit.out.vMps == slip.out.vMps);
+        expectTrue("slip wheels correct position only along roll",
+                   fabs(sn * dx + c * dz) < 1e-6 && fabs(c * dx - sn * dz) > 1e-3);
         expectTrue("slip wheels preserve nonzero lateral speed", slip.nhcSuspended &&
                    nearEq(slip.out.vRightMps, -0.08f, 1e-6f));
-        expectTrue("slip wheels still correct rolling speed and scale",
+        expectTrue("slip wheels still correct rolling speed, bias and scale",
                    sign * (slip.out.vMps - pred.out.vMps) > 0.05f &&
-                   nearEq(slip.out.vMps, normal.out.vMps, 1e-6f) &&
+                   nearEq(slip.out.vMps, fixed.out.vMps, 1e-6f) &&
+                   fabsf(slip.baRight - pred.baRight) > 1e-4f &&
                    fabsf(slip.scaleLeft) < fabsf(pred.scaleLeft) && fabsf(slip.scaleRight) < fabsf(pred.scaleRight));
 
         double before[WALL_FUSION_NX][WALL_FUSION_NX], after[WALL_FUSION_NX][WALL_FUSION_NX];
         bodyCovariance(&pred, before);
         bodyCovariance(&slip, after);
-        expectTrue("slip Joseph update preserves lateral variance",
-                   fabs(after[2][2] - before[2][2]) < 1e-10 && after[1][1] < before[1][1] &&
+        /* 航向、侧速、侧向位置和 Zb 零偏的增益全为零，对应 4×4 子块必须保持预测值。 */
+        bool preserved = true;
+        for (int i = 0; i <= 6; i += 2)
+            for (int j = 0; j <= 6; j += 2)
+                preserved = preserved && fabs(after[i][j] - before[i][j]) < 1e-10;
+        expectTrue("slip Joseph update preserves protected block", preserved);
+        expectTrue("slip Joseph update corrects roll and cross covariance",
+                   after[1][1] < before[1][1] && after[3][3] < before[3][3] &&
                    fabs(after[1][2]) < fabs(before[1][2]) && pSymmetric(&slip));
     }
 }
@@ -727,7 +846,9 @@ static void testNhcRecoveryState(void)
     s.p[1][3] = s.p[3][1] = 0.006;
     s.p[6][6] = 0.01;
     s.p[6][4] = s.p[4][6] = -0.003;
-    /* 重力更新改变航向。对照组推迟 NHC，提供恢复前最终航向及协方差。 */
+    /* 恢复拍轮速仍受限，重力可改航向。对照组仅推迟 NHC，提供重置前最终状态。 */
+    s.zvFill = WALL_FUSION_ZV_WS;
+    s.sinceWheelS = 1.0f / WALL_FUSION_WHEEL_HZ - in.dtS;
     accForYaw(0.62f, in.accMps2);
     s.sinceGravityS = 1.0f / WALL_FUSION_GRAVITY_HZ - in.dtS;
     wallFusionState_t control = s;
@@ -739,7 +860,8 @@ static void testNhcRecoveryState(void)
     wallFusionStep(&s, &in);
     expectTrue("no recovery 0.1 ms early", early.nhcSuspended && early.nhcHeld == 1 &&
                early.nhcRecovered == 0 && early.baForward == control.baForward);
-    expectTrue("recovery fixture excited", control.nhcSuspended && fabsf(control.out.vRightMps) > 0.001f &&
+    expectTrue("recovery fixture excited", control.nhcSuspended && control.sinceWheelS < 1e-6f &&
+               fabsf(control.out.vRightMps) > 0.001f &&
                fabsf(control.out.yawRad - 0.6f) > 0.005f && control.baForward != 0);
     expectTrue("reset only side speed and Zb bias", s.nhcRecovered == 1 && !s.nhcSuspended &&
                s.baForward == 0 && fabsf(s.out.vRightMps) < 1.0e-6f &&
@@ -1534,6 +1656,53 @@ static void testTiltedSpin(void)
     expectTrue("missing wheels cannot confirm motion as static", !s.stationary && !s.out.valid);
 }
 
+/* 只让轮速到期。两轮同速，先验滚速为零，0.20 m/s 对应两轮的标准化残差约 3.9。 */
+static void testWheelIgg3Thresholds(void)
+{
+    wallFusionInput_t in;
+    fillBase(&in);
+    in.leftAngleValid = in.rightAngleValid = false;
+    wallFusionState_t base;
+    wallFusionInit(&base);
+    expectTrue("wheel IGG3 defaults", base.wheelIgg3K0 == WALL_FUSION_IGG3_K0 &&
+               base.wheelIgg3K1 == WALL_FUSION_IGG3_K1);
+    const float rpmPerMps = 60.0f / (2.0f * (float)M_PI * in.wheelRadiusM);
+    base.p[1][1] = 0.0001;
+    base.sinceWheelS = 1.0f / WALL_FUSION_WHEEL_HZ - in.dtS;
+    for (int sign = -1; sign <= 1; sign += 2)
+    {
+        wallFusionState_t full = base, soft = base, spike = base;
+        soft.wheelIgg3K0 = spike.wheelIgg3K0 = 2.0;
+        soft.wheelIgg3K1 = 8.0;
+        spike.wheelIgg3K1 = 3.0;
+        wallFusionState_t veto = soft;
+        veto.baRight = sign * WALL_FUSION_BA_MAX_MPS2;
+        veto.p[5][1] = veto.p[1][5] = 0.001;
+        in.leftOutputRpm = in.rightOutputRpm = sign * 0.20f * rpmPerMps;
+        wallFusionStep(&full, &in);
+        wallFusionStep(&soft, &in);
+        wallFusionStep(&spike, &in);
+        wallFusionStep(&veto, &in);
+        expectTrue("wheel IGG3 reduces but preserves signed correction",
+                   sign * soft.nomVx > 1e-4f && sign * (full.nomVx - soft.nomVx) > 1e-4f &&
+                   fabsf(spike.nomVx) < 1e-6f && !soft.biasRejected && !spike.biasRejected);
+        expectTrue("wheel IGG3 reduces information", full.p[1][1] < soft.p[1][1] &&
+                   soft.p[1][1] < spike.p[1][1] && pSymmetric(&soft));
+        expectTrue("wheel IGG3 counts two soft wheels as one epoch", soft.wheelIgg3Downweighted == 1 &&
+                   !full.wheelIgg3Downweighted && !spike.wheelIgg3Downweighted);
+        expectTrue("wheel IGG3 excludes rejected updates", veto.biasRejected == 2 &&
+                   !veto.wheelIgg3Downweighted && veto.nomVx == 0.0f);
+
+        full = soft = base;
+        soft.wheelIgg3K0 = 2.0;
+        soft.wheelIgg3K1 = 8.0;
+        in.leftOutputRpm = in.rightOutputRpm = sign * 0.04f * rpmPerMps;
+        wallFusionStep(&full, &in);
+        wallFusionStep(&soft, &in);
+        expectTrue("small wheel residual unchanged", sameEstimate(&full, &soft) && !soft.wheelIgg3Downweighted);
+    }
+}
+
 static void testWheelIgg3RejectsSpike(void)
 {
     wallFusionState_t s;
@@ -1640,6 +1809,8 @@ static void testConfigLoad(void)
                isfinite(cfg.nhc.rollbackS) && cfg.nhc.rollbackS >= 0);
     expectTrue("configured IMU recovery", cfg.gapParams.stableS > 0 && cfg.gapParams.accToleranceMps2 > 0);
     expectTrue("configured tilt limit", isfinite(cfg.tiltAccMaxMps2) && cfg.tiltAccMaxMps2 > 0);
+    expectTrue("configured wheel IGG3 thresholds", cfg.wheelIgg3K0 > 0 &&
+               cfg.wheelIgg3K0 < cfg.wheelIgg3K1 && isfinite(cfg.wheelIgg3K1));
     expectTrue("legacy config nhc defaults", wallFusionConfigLoad("config/spin.conf", &cfg) == WALL_FUSION_OK &&
                cfg.nhc.rejectU == WALL_FUSION_NHC_REJECT_U && cfg.nhc.recoveryU == WALL_FUSION_NHC_RECOVERY_U &&
                cfg.nhc.recoveryS == WALL_FUSION_NHC_RECOVERY_S && cfg.nhc.varMin == WALL_FUSION_NHC_VAR_MIN &&
@@ -1647,6 +1818,8 @@ static void testConfigLoad(void)
     expectTrue("legacy IMU recovery defaults", cfg.gapParams.stableS == WALL_FUSION_IMU_RECOVERY_S &&
                cfg.gapParams.accToleranceMps2 == WALL_FUSION_IMU_RECOVERY_ACC_MPS2);
     expectTrue("legacy tilt limit", cfg.tiltAccMaxMps2 == WALL_FUSION_TILT_ACC_MAX_MPS2);
+    expectTrue("legacy wheel IGG3 defaults", cfg.wheelIgg3K0 == WALL_FUSION_IGG3_K0 &&
+               cfg.wheelIgg3K1 == WALL_FUSION_IGG3_K1);
     expectTrue("missing file", wallFusionConfigLoad("config/no_such.conf", &cfg) == WALL_FUSION_EINVAL);
 }
 
@@ -1661,6 +1834,7 @@ int main(void)
     testNhcGate();
     testNhcInstanceParams();
     testNhcRollback();
+    testNhcRollbackAnchorBias();
     testNhcRollbackBoundaries();
     testNhcCadence();
     testNhcRecoveryThreshold();
@@ -1682,6 +1856,7 @@ int main(void)
     testSpinningWheels();
     testWallSpinVibration();
     testTiltedSpin();
+    testWheelIgg3Thresholds();
     testWheelIgg3RejectsSpike();
     testAlignBodyOrigin();
     testConfigLoad();

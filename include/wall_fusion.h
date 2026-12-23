@@ -95,7 +95,7 @@ extern "C" {
 #endif
 /// 倾角观测允许的原始三轴比力模长上限，m/s²（含重力）。
 #define WALL_FUSION_TILT_ACC_MAX_MPS2 (12.0f)
-/// 轮速 IGG3。与定位 v2 的 wheel_igg3_k0、wheel_igg3_k1 相同，λ 乘在该轮的 R 上
+/// 轮速 IGG3 的兼容默认值；可通过实例的 wheelIgg3K0、wheelIgg3K1 覆盖。
 #define WALL_FUSION_IGG3_K0       (5.0)
 #define WALL_FUSION_IGG3_K1       (15.0)
 /// 静止检测窗口、里程计窗口和 GLRT 阈值，对应 ins-zv_ws、ins-zv_odt、ins-zv_siga、ins-zv_sigg、ins-zv_gamma1
@@ -253,6 +253,8 @@ typedef struct
     float sinceWheelS;
     float sinceNhcS;
     float sinceGravityS;
+    double wheelIgg3K0, wheelIgg3K1;  ///< 左右轮分别检验，共用无量纲门限 0 < k0 < k1
+    uint32_t wheelIgg3Downweighted;  ///< 成功软降权的轮速更新拍数，两轮同拍只计一次
     float tiltAccMaxMps2;
     uint32_t tiltAccRejected;  ///< 到期时因原始三轴模长超限跳过的倾角修正次数
     bool nhcSuspended;
